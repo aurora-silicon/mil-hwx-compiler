@@ -10,6 +10,13 @@
     if ([name isEqualToString:@"uint64"]) return ANEElementTypeUInt64;
     if ([name isEqualToString:@"bool"]) return ANEElementTypeBool;
     if ([name isEqualToString:@"string"]) return ANEElementTypeString;
+    if ([name isEqualToString:@"uint8"]) return ANEElementTypeUInt8;
+    if ([name isEqualToString:@"int4"]) return ANEElementTypeInt4;
+    if ([name isEqualToString:@"uint4"]) return ANEElementTypeUInt4;
+    if ([name isEqualToString:@"uint1"]) return ANEElementTypeUInt1;
+    if ([name isEqualToString:@"uint2"]) return ANEElementTypeUInt2;
+    if ([name isEqualToString:@"uint3"]) return ANEElementTypeUInt3;
+    if ([name isEqualToString:@"uint6"]) return ANEElementTypeUInt6;
     return ANEElementTypeInvalid;
 }
 

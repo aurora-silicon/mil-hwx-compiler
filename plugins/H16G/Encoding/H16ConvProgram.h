@@ -15,9 +15,13 @@ struct Layer {
     // Kernel bytes per lane when they depend on the weights (sparse
     // stride-2 sections); all zero derives them from the shape.
     std::array<std::uint32_t,16> kernelChunks{};
-    // Quantized weights (H17 int8): the 0x4900-0x4910 words of the task.
+    // Quantized or palettized weights (H17): the 0x4900-0x4910 words of the task.
     struct Quant {
         bool enabled = false;
+        std::uint8_t kind = 1;           // 0x4900[3:0] wKind
+        std::uint8_t width = 8;          // 0x4900[7:4] bits per code
+        bool zeroPoints = false;         // 0x4900[24] hasZP (clears the H17 flag)
+        bool palette = false;            // 0x4904 unscaled nibble 0xf
         bool perLaneScale = false;
         std::uint16_t tensorScale = 0;   // 0x4910[15:0], fp16; 0 per lane
         std::uint16_t scaleExponent = 0; // 0x4910[31:16]
@@ -282,20 +286,26 @@ h13::Program encodeConv(Generation generation, ConvShape shape,
                         const std::uint8_t *weights, std::size_t weightBytes,
                         const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
                         Layer *layerOut = nullptr);
-/// Signed int8 conv weights in MIL `[Cout, Cin, kh, kw]` order with one
-/// dequantize scale for the tensor or one per output channel (no zero point).
-struct Int8Weights {
-    const std::int8_t *codes = nullptr;
+/// Quantized or palettized conv weights in MIL `[Cout, Cin, kh, kw]` order,
+/// one code per byte (signed codes in two's complement). Integer formats
+/// dequantize as (code - zeroPoint) * scale; palettes as palette[code].
+enum class QuantFormat : std::uint8_t { UInt8 = 0, Int8 = 1, UInt4 = 4, Int4 = 5, Palette = 6 };
+struct QuantWeights {
+    QuantFormat format = QuantFormat::Int8;
+    unsigned bits = 8;                     // 8, 4, or palette 1/2/4/6/8
+    const std::uint8_t *codes = nullptr;
     std::size_t count = 0;
-    std::vector<double> scales;
+    std::vector<double> scales;            // integer formats: 1 or Cout
+    std::vector<std::uint8_t> zeroPoints;  // integer formats: empty or Cout, in code form
+    std::vector<std::uint16_t> palette;    // palette: 2^bits fp16 entries
 };
-/// Empty when encodeConvInt8 covers the layer: H17, dense 1x1 stride 1 with a
+/// Empty when encodeConvQuant covers the layer: H17, dense 1x1 stride 1 with a
 /// measured schedule and Cout/16 output lanes in one chunk per NE.
-std::string int8ConvRefusal(Generation generation, ConvShape shape);
-h13::Program encodeConvInt8(Generation generation, ConvShape shape,
-                            const Int8Weights &weights,
-                            const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
-                            Layer *layerOut = nullptr);
+std::string quantConvRefusal(Generation generation, ConvShape shape);
+h13::Program encodeConvQuant(Generation generation, ConvShape shape,
+                             const QuantWeights &weights,
+                             const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
+                             Layer *layerOut = nullptr);
 // One program of the encoded standalone layers linked through DRAM scratch
 // (slot 3, two ping-pong regions) with the DependencyMode edge form, which
 // ran exactly on the J700 (MobileNetV1 224, 28 tasks).
