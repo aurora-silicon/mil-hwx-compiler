@@ -1580,11 +1580,8 @@ static BOOL normParityPlan(ANEGraphOperation *operation, H13NormPlan *plan) {
     return YES;
 }
 
-/// A number literal, bare or inside a scalar call such as `fp16(0x1p-3)`.
+/// A bare number literal.
 static BOOL numberLiteral(ANEGraphArgument *argument, double *value) {
-    if (argument.kind == ANEGraphArgumentKindCall && !argument.calleeValueType &&
-        argument.callArguments.count == 1)
-        argument = argument.callArguments[0].value;
     if (argument.kind != ANEGraphArgumentKindFloatingPoint &&
         argument.kind != ANEGraphArgumentKindInteger) return NO;
     const char *text = argument.text.UTF8String;
@@ -1594,23 +1591,108 @@ static BOOL numberLiteral(ANEGraphArgument *argument, double *value) {
     return end != text && !*end && std::isfinite(*value);
 }
 
-/// The numbers of a scalar literal or of a typed inline tensor list.
-static BOOL numberList(ANEGraphArgument *argument, std::vector<double> *values) {
-    values->clear();
-    double scalar = 0;
-    if (numberLiteral(argument, &scalar)) {
-        values->push_back(scalar);
+/// A value as its MIL element type stores it: fp16 and fp32 round to
+/// nearest even; int8 must be a whole number in range.
+static BOOL storedValue(ANEElementType type, double *value) {
+    switch (type) {
+    case ANEElementTypeFP16: {
+        const uint16_t bits = fp16Bits(*value);
+        if ((bits & 0x7c00u) == 0x7c00u) return NO;
+        *value = decodedFP16(bits);
         return YES;
     }
-    if (argument.kind != ANEGraphArgumentKindCall || !argument.calleeValueType ||
-        argument.callArguments.count != 1) return NO;
-    ANEGraphArgument *list = argument.callArguments[0].value;
-    if (list.kind != ANEGraphArgumentKindList) return NO;
-    for (ANEGraphArgument *element in list.elements) {
-        if (!numberLiteral(element, &scalar)) return NO;
-        values->push_back(scalar);
+    case ANEElementTypeFP32:
+        *value = static_cast<float>(*value);
+        return std::isfinite(*value);
+    case ANEElementTypeInt8:
+        return *value == std::floor(*value) && *value >= -128 && *value <= 127;
+    default:
+        return NO;
     }
-    return values->size() == argument.calleeValueType.shape.firstObject.unsignedIntegerValue;
+}
+
+/// One or `outputs` values of a `constexpr_affine_dequantize` parameter of
+/// element type `want` (fp16 also takes fp32): a scalar call such as
+/// `fp16(0x1p-3)`, a rank-0 typed tensor, or a rank-1 typed tensor whose
+/// payload is an inline list or a BLOBFILE.
+static BOOL dequantizeParameter(ANEGraphOperation *producer, NSString *name,
+                                ANEElementType want, std::uint32_t outputs,
+                                NSURL *modelRoot, ANEDiagnosticEngine *diagnostics,
+                                std::vector<double> *values) {
+    values->clear();
+    ANEGraphArgument *argument = producer.attributes[name];
+    if (argument.kind != ANEGraphArgumentKindCall || argument.callArguments.count != 1)
+        return NO;
+    ANEGraphArgument *payload = argument.callArguments[0].value;
+    ANEValueType *type = argument.calleeValueType;
+    ANEElementType element = ANEElementTypeInvalid;
+    NSUInteger count = 1;
+    if (!type) {
+        NSString *callee = argument.calleeName;
+        element = [callee isEqualToString:@"fp16"] ? ANEElementTypeFP16
+            : [callee isEqualToString:@"fp32"] ? ANEElementTypeFP32
+            : [callee isEqualToString:@"int8"] ? ANEElementTypeInt8 : ANEElementTypeInvalid;
+    } else {
+        element = type.elementType;
+        if (type.kind != ANEValueTypeKindTensor || type.shape.count > 1) return NO;
+        if (type.shape.count == 1) count = type.shape[0].unsignedIntegerValue;
+    }
+    const BOOL floating = want == ANEElementTypeFP16;
+    if (floating ? (element != ANEElementTypeFP16 && element != ANEElementTypeFP32)
+                 : element != want) return NO;
+    if (count != 1 && count != outputs) return NO;
+    double value = 0;
+    if (type && type.shape.count == 1 && payload.kind == ANEGraphArgumentKindCall &&
+        [payload.calleeName isEqualToString:@"BLOBFILE"]) {
+        const NSUInteger size = element == ANEElementTypeFP32 ? 4 : element == ANEElementTypeFP16 ? 2 : 1;
+        NSData *data = [ANEBlobResolver loadBlobInArgument:argument
+            expectedBytes:count * size modelRoot:modelRoot diagnostics:diagnostics
+            range:producer.range];
+        if (!data) return NO;
+        const auto *bytes = static_cast<const std::uint8_t *>(data.bytes);
+        for (NSUInteger index = 0; index < count; ++index) {
+            if (element == ANEElementTypeFP16) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, bytes + 2 * index, 2);
+                if ((bits & 0x7c00u) == 0x7c00u) return NO;
+                value = decodedFP16(bits);
+            } else if (element == ANEElementTypeFP32) {
+                float word = 0;
+                std::memcpy(&word, bytes + 4 * index, 4);
+                if (!std::isfinite(word)) return NO;
+                value = word;
+            } else {
+                value = static_cast<std::int8_t>(bytes[index]);
+            }
+            values->push_back(value);
+        }
+        return YES;
+    }
+    if (type && type.shape.count == 1) {
+        if (payload.kind != ANEGraphArgumentKindList || payload.elements.count != count)
+            return NO;
+        for (ANEGraphArgument *item in payload.elements) {
+            if (!numberLiteral(item, &value) || !storedValue(element, &value)) return NO;
+            values->push_back(value);
+        }
+        return YES;
+    }
+    if (!numberLiteral(payload, &value) || !storedValue(element, &value)) return NO;
+    values->push_back(value);
+    return YES;
+}
+
+/// `axis = int32(0)` or a rank-0 int32 tensor holding 0.
+static BOOL axisZero(ANEGraphArgument *argument) {
+    long long axis = -1;
+    if (argument.kind == ANEGraphArgumentKindCall && argument.calleeValueType) {
+        ANEValueType *type = argument.calleeValueType;
+        if (type.kind != ANEValueTypeKindTensor || type.shape.count ||
+            type.elementType != ANEElementTypeInt32 || argument.callArguments.count != 1)
+            return NO;
+        argument = argument.callArguments[0].value;
+    }
+    return int32Literal(argument, &axis) && axis == 0;
 }
 
 /// The int8 codes and dequantize scales of a conv weight produced by
@@ -1622,19 +1704,21 @@ static BOOL int8ConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
                            std::vector<double> *scales) {
     ANEGraphOperation *producer = weight.producer;
     ANEGraphArgument *data = producer.attributes[@"quantized_data"];
-    long long axis = -1;
     std::vector<double> zeroPoints;
+    const NSUInteger errorsBefore = diagnostics.errorCount;
     if (data.kind != ANEGraphArgumentKindCall ||
         data.calleeValueType.elementType != ANEElementTypeInt8 ||
         ![data.calleeValueType.shape isEqualToArray:weight.type.shape] ||
-        !int32Literal(producer.attributes[@"axis"], &axis) || axis != 0 ||
-        !numberList(producer.attributes[@"zero_point"], &zeroPoints) ||
-        (zeroPoints.size() != 1 && zeroPoints.size() != outputs) ||
-        !numberList(producer.attributes[@"scale"], scales) ||
-        (scales->size() != 1 && scales->size() != outputs))
+        !axisZero(producer.attributes[@"axis"]) ||
+        !dequantizeParameter(producer, @"zero_point", ANEElementTypeInt8, outputs,
+                             modelRoot, diagnostics, &zeroPoints) ||
+        !dequantizeParameter(producer, @"scale", ANEElementTypeFP16, outputs,
+                             modelRoot, diagnostics, scales)) {
+        if (diagnostics.errorCount != errorsBefore) return NO;
         return reject(diagnostics,
             @"H17 int8 conv weights need constexpr_affine_dequantize with int8 data, axis 0, and one or Cout scales and zero points",
             producer, convDiagnostic());
+    }
     for (double zero : zeroPoints)
         if (zero != 0)
             return reject(diagnostics, @"H17 int8 conv weights need zero points of 0",

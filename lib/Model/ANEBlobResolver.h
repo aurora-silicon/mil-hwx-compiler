@@ -10,6 +10,12 @@ NS_ASSUME_NONNULL_BEGIN
                                 expectedBytes:(NSUInteger)expectedBytes
                                      modelRoot:(NSURL *)modelRoot
                                    diagnostics:(ANEDiagnosticEngine *)diagnostics;
+/// The payload of the BLOBFILE call inside one attribute argument.
++ (nullable NSData *)loadBlobInArgument:(ANEGraphArgument *)argument
+                          expectedBytes:(NSUInteger)expectedBytes
+                               modelRoot:(NSURL *)modelRoot
+                             diagnostics:(ANEDiagnosticEngine *)diagnostics
+                                   range:(ANESourceRange)range;
 @end
 
 NS_ASSUME_NONNULL_END
