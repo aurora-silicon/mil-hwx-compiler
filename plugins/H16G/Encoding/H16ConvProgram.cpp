@@ -1,6 +1,7 @@
 #include "H16ConvProgram.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -289,9 +290,21 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
         if (last) r[0x4158]=r[0x415c]=s.output.channels*dstRow;
     }
     const bool sparseKernel = s.stride==2 && sparse;
-    if (h17 || sparseKernel) r[0x4900]=(h17 ? 0x10000082 : 0x82) | (sparseKernel ? 0x100 : 0);
-    r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
-    r[0x4910]=0x3c00;
+    if (layer.quant.enabled) {
+        // int8 weights (vane neCfgQuant/neOpQuant): wKind 1, wWidth 8, the
+        // H17 flag (no zero points), integer formats clear the unscaled
+        // nibble, and 0x490c is written even when the bias shift is zero.
+        const auto &q=layer.quant;
+        r[0x4900]=0x10000081;
+        r[0x4904]=0x100000 | (q.perLaneScale ? 0x4000 : 0) |
+                  (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
+        r[0x490c]=U32(q.biasShift)<<16;
+        r[0x4910]=q.tensorScale | U32(q.scaleExponent)<<16;
+    } else {
+        if (h17 || sparseKernel) r[0x4900]=(h17 ? 0x10000082 : 0x82) | (sparseKernel ? 0x100 : 0);
+        r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
+        r[0x4910]=0x3c00;
+    }
     if (first) {
         r[0x4d00]=0x21; r[0x4d08]=0xce;
         r[0x4d10]=r[0x4d14]=0;
@@ -2072,6 +2085,27 @@ std::vector<std::uint8_t> packGroupedConv(ConvShape s, const std::uint8_t *weigh
     }
     return out;
 }
+namespace {
+h13::Program standaloneConv(Generation gen, const Layer &layer,
+                            std::vector<std::uint8_t> constants) {
+    const ConvShape s=layer.shape;
+    auto d=describe(gen,{layer},true);
+    if (constants.size()!=d.kernelBytes) throw std::logic_error("packed kernel disagrees with the chunk table");
+    h13::Program p;
+    p.task=std::move(d.stream); p.constants=std::move(constants);
+    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    p.kernelRelocations=std::move(d.kernelRelocations);
+    const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
+        const std::uint64_t row=align64(2*shape.width),plane=row*shape.height;
+        const auto bytes=(plane*shape.channels+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
+    };
+    p.inputs={tensor(s.input,5)}; p.output=tensor(s.output,4);
+    p.formulaBuilt=true; p.depthwiseConv=s.groups==s.input.channels;
+    return p;
+}
+}
 h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights, std::size_t size,
                         const std::uint8_t *bias, std::size_t biasBytes, Layer *layerOut) {
     if (auto why=executableRefusal(s); !why.empty()) throw std::invalid_argument(why);
@@ -2088,21 +2122,136 @@ h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights
     } else {
         constants=h13::packConvWeights(s,weights,size,bias,biasBytes);
     }
-    auto d=describe(gen,{layer},true);
-    if (constants.size()!=d.kernelBytes) throw std::logic_error("packed kernel disagrees with the chunk table");
+    auto p=standaloneConv(gen,layer,std::move(constants));
     if (layerOut) *layerOut=layer;
-    h13::Program p;
-    p.task=std::move(d.stream); p.constants=std::move(constants);
-    p.firstTaskBytes=p.task.size(); p.taskCount=1;
-    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
-    p.kernelRelocations=std::move(d.kernelRelocations);
-    const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
-        const std::uint64_t row=align64(2*shape.width),plane=row*shape.height;
-        const auto bytes=(plane*shape.channels+0x3fff)&~std::uint64_t(0x3fff);
-        return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
-    };
-    p.inputs={tensor(s.input,5)}; p.output=tensor(s.output,4);
-    p.formulaBuilt=true; p.depthwiseConv=s.groups==s.input.channels;
+    return p;
+}
+
+// H17 int8 conv weights. The register fields (0x4900 neCfgQuant, 0x4904
+// neOpQuant, 0x490c scalarBiasExt, 0x4910 neScaleExt), the scale exponent
+// and bias-shift rules, and the per-NE block layout follow aurora-silicon/vane
+// 5d9e6f9 (Vane/Quant.lean, Vane/Register.lean, Vane/Conv.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+namespace {
+// IEEE binary16, round to nearest with ties to even; -0 becomes +0.
+std::uint16_t halfBits(double x) {
+    if (std::isnan(x)) return 0x7e00;
+    const std::uint16_t sign=std::signbit(x) ? 0x8000 : 0;
+    double a=std::fabs(x);
+    if (a==0) return 0;
+    if (a>=65520.0) return sign | 0x7c00;
+    int e=0;
+    std::frexp(a,&e);                    // a = m * 2^e, m in [0.5, 1)
+    const int exponent=std::max(e-1,-14); // subnormals share 2^-14
+    const double q=std::ldexp(a,10-exponent);
+    double f=std::floor(q);
+    const double r=q-f;
+    if (r>0.5 || (r==0.5 && std::fmod(f,2.0)!=0)) f+=1;
+    const auto m=static_cast<std::uint32_t>(f);
+    // m carries the hidden bit for normals; a carry into 2^11 bumps the
+    // exponent, which the plain sum below does by construction.
+    const std::uint32_t bits=m<1024 ? m : (std::uint32_t(exponent+15)<<10) + (m-1024);
+    if (bits>=0x7c00) return sign | 0x7c00;
+    const auto out=static_cast<std::uint16_t>(sign | bits);
+    return out==0x8000 ? 0 : out;
+}
+double halfValue(std::uint16_t h) {
+    const int exponent=(h>>10)&0x1f, fraction=h&0x3ff;
+    const double v=exponent ? std::ldexp(1024.0+fraction,exponent-25)
+                            : std::ldexp(double(fraction),-24);
+    return (h&0x8000) ? -v : v;
+}
+bool finiteHalf(std::uint16_t h) { return (h&0x7c00)!=0x7c00; }
+}
+std::string int8ConvRefusal(Generation gen, ConvShape s) {
+    if (gen!=Generation::H17) return "int8 conv weights are encoded for H17 only";
+    if (auto why=executableRefusal(s); !why.empty()) return why;
+    if (s.kernel!=1 || s.kernelWidth!=1 || s.stride!=1 || s.groups!=1)
+        return "int8 conv weights cover dense 1x1 stride-1 layers only";
+    const Schedule *p=schedule(s);
+    const U32 lanes=s.output.channels/16;
+    const U32 cap=std::max(s.input.height,s.input.width)<=8 ? 32 : 16;
+    if (s.output.channels%16 || !lanes || (lanes&(lanes-1)) || lanes>cap ||
+        p->chunkOutputs || (p->ocg>=0 && (1u<<p->ocg)!=lanes))
+        return "int8 conv weights need Cout/16 output lanes in one chunk per NE";
+    return {};
+}
+h13::Program encodeConvInt8(Generation gen, ConvShape s, const Int8Weights &w,
+                            const std::uint8_t *bias, std::size_t biasBytes,
+                            Layer *layerOut) {
+    if (auto why=int8ConvRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    const U32 cin=s.input.channels, cout=s.output.channels, lanes=cout/16;
+    if (!w.codes || w.count!=std::size_t(cout)*cin)
+        throw std::invalid_argument("int8 conv needs Cout*Cin weight codes");
+    if (w.scales.size()!=1 && w.scales.size()!=cout)
+        throw std::invalid_argument("int8 conv needs one scale or one per output channel");
+    for (double scale : w.scales)
+        if (!std::isfinite(scale) || scale<=0)
+            throw std::invalid_argument("int8 conv scales must be finite and positive");
+    if (s.bias!=(bias!=nullptr) || (bias && biasBytes!=std::size_t(cout)*2))
+        throw std::invalid_argument("int8 conv bias must hold one fp16 value per output channel");
+    Layer layer{s,false};
+    auto &q=layer.quant;
+    q.enabled=true;
+    q.perLaneScale=w.scales.size()>1;
+    // pexp: the smallest e in 0..30 with minScale * 2^e >= 2^-16.
+    const double minScale=*std::min_element(w.scales.begin(),w.scales.end());
+    U32 pexp=30;
+    for (U32 e=0; e<=30; ++e)
+        if (std::ldexp(minScale,int(e))>=std::ldexp(1.0,-16)) { pexp=e; break; }
+    std::vector<std::uint16_t> stored(cout);
+    std::vector<double> effective(cout);
+    for (U32 o=0; o<cout; ++o) {
+        const double raw=w.scales.size()==1 ? w.scales[0] : w.scales[o];
+        const std::uint16_t h=halfBits(std::ldexp(raw,int(pexp)));
+        if (!h || !finiteHalf(h) || (h&0x8000))
+            throw std::invalid_argument("int8 conv scale does not fit a positive finite fp16 after the scale exponent");
+        stored[o]=h;
+        effective[o]=std::ldexp(halfValue(h),-int(pexp));
+    }
+    q.scaleExponent=std::uint16_t(pexp);
+    q.tensorScale=q.perLaneScale ? 0 : stored[0];
+    // The kernel bias row holds bias/scale, shifted right by biasShift: the
+    // smallest s in 0..15 with max |bias/scale| / 2^s < 32768.
+    std::vector<std::uint16_t> folded;
+    if (bias) {
+        std::vector<double> values(cout);
+        double maxRatio=0;
+        for (U32 o=0; o<cout; ++o) {
+            const std::uint16_t h=std::uint16_t(bias[2*o] | bias[2*o+1]<<8);
+            if (!finiteHalf(h)) throw std::invalid_argument("int8 conv bias must be finite fp16");
+            values[o]=halfValue(h);
+            maxRatio=std::max(maxRatio,std::fabs(values[o]/effective[o]));
+        }
+        U32 shift=15;
+        for (U32 n=0; n<=15; ++n)
+            if (std::ldexp(maxRatio,-int(n))<32768.0) { shift=n; break; }
+        q.biasShift=std::uint16_t(shift);
+        folded.resize(cout);
+        for (U32 o=0; o<cout; ++o) {
+            folded[o]=halfBits(std::ldexp(values[o]/effective[o],-int(shift)));
+            if (!finiteHalf(folded[o]))
+                throw std::invalid_argument("int8 conv folded bias overflows fp16");
+        }
+    }
+    // NE i owns outputs [i*lanes, (i+1)*lanes): [scale row][folded bias row]
+    // [codes by input channel, lane fastest], padded to 64 bytes.
+    const U32 chunk=align64((q.perLaneScale ? 2*lanes : 0) + (bias ? 2*lanes : 0) + cin*lanes);
+    if (chunk>0x10000) throw std::invalid_argument("int8 conv kernel chunk exceeds 64 KiB");
+    std::vector<std::uint8_t> constants(16*std::size_t(chunk),0);
+    for (U32 i=0; i<16; ++i) {
+        std::size_t at=std::size_t(i)*chunk;
+        const U32 first=i*lanes;
+        const auto put=[&](std::uint16_t h) { constants[at++]=std::uint8_t(h); constants[at++]=std::uint8_t(h>>8); };
+        if (q.perLaneScale) for (U32 k=0; k<lanes; ++k) put(stored[first+k]);
+        if (bias) for (U32 k=0; k<lanes; ++k) put(folded[first+k]);
+        for (U32 c=0; c<cin; ++c)
+            for (U32 k=0; k<lanes; ++k)
+                constants[at++]=static_cast<std::uint8_t>(w.codes[std::size_t(first+k)*cin+c]);
+    }
+    layer.kernelChunks.fill(chunk);
+    auto p=standaloneConv(gen,layer,std::move(constants));
+    if (layerOut) *layerOut=layer;
     return p;
 }
 void fuseRelu(h13::Program &p) {

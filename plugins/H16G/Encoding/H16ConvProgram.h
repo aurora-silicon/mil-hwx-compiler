@@ -15,6 +15,14 @@ struct Layer {
     // Kernel bytes per lane when they depend on the weights (sparse
     // stride-2 sections); all zero derives them from the shape.
     std::array<std::uint32_t,16> kernelChunks{};
+    // Quantized weights (H17 int8): the 0x4900-0x4910 words of the task.
+    struct Quant {
+        bool enabled = false;
+        bool perLaneScale = false;
+        std::uint16_t tensorScale = 0;   // 0x4910[15:0], fp16; 0 per lane
+        std::uint16_t scaleExponent = 0; // 0x4910[31:16]
+        std::uint16_t biasShift = 0;     // 0x490c[31:16]
+    } quant{};
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -274,6 +282,20 @@ h13::Program encodeConv(Generation generation, ConvShape shape,
                         const std::uint8_t *weights, std::size_t weightBytes,
                         const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
                         Layer *layerOut = nullptr);
+/// Signed int8 conv weights in MIL `[Cout, Cin, kh, kw]` order with one
+/// dequantize scale for the tensor or one per output channel (no zero point).
+struct Int8Weights {
+    const std::int8_t *codes = nullptr;
+    std::size_t count = 0;
+    std::vector<double> scales;
+};
+/// Empty when encodeConvInt8 covers the layer: H17, dense 1x1 stride 1 with a
+/// measured schedule and Cout/16 output lanes in one chunk per NE.
+std::string int8ConvRefusal(Generation generation, ConvShape shape);
+h13::Program encodeConvInt8(Generation generation, ConvShape shape,
+                            const Int8Weights &weights,
+                            const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
+                            Layer *layerOut = nullptr);
 // One program of the encoded standalone layers linked through DRAM scratch
 // (slot 3, two ping-pong regions) with the DependencyMode edge form, which
 // ran exactly on the J700 (MobileNetV1 224, 28 tasks).

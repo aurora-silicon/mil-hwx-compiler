@@ -1580,6 +1580,95 @@ static BOOL normParityPlan(ANEGraphOperation *operation, H13NormPlan *plan) {
     return YES;
 }
 
+/// A number literal, bare or inside a scalar call such as `fp16(0x1p-3)`.
+static BOOL numberLiteral(ANEGraphArgument *argument, double *value) {
+    if (argument.kind == ANEGraphArgumentKindCall && !argument.calleeValueType &&
+        argument.callArguments.count == 1)
+        argument = argument.callArguments[0].value;
+    if (argument.kind != ANEGraphArgumentKindFloatingPoint &&
+        argument.kind != ANEGraphArgumentKindInteger) return NO;
+    const char *text = argument.text.UTF8String;
+    if (!text) return NO;
+    char *end = nullptr;
+    *value = std::strtod(text, &end);
+    return end != text && !*end && std::isfinite(*value);
+}
+
+/// The numbers of a scalar literal or of a typed inline tensor list.
+static BOOL numberList(ANEGraphArgument *argument, std::vector<double> *values) {
+    values->clear();
+    double scalar = 0;
+    if (numberLiteral(argument, &scalar)) {
+        values->push_back(scalar);
+        return YES;
+    }
+    if (argument.kind != ANEGraphArgumentKindCall || !argument.calleeValueType ||
+        argument.callArguments.count != 1) return NO;
+    ANEGraphArgument *list = argument.callArguments[0].value;
+    if (list.kind != ANEGraphArgumentKindList) return NO;
+    for (ANEGraphArgument *element in list.elements) {
+        if (!numberLiteral(element, &scalar)) return NO;
+        values->push_back(scalar);
+    }
+    return values->size() == argument.calleeValueType.shape.firstObject.unsignedIntegerValue;
+}
+
+/// The int8 codes and dequantize scales of a conv weight produced by
+/// `constexpr_affine_dequantize` (coremltools: axis 0, zero point, scale one
+/// value or one per output channel). Only zero points of 0 are accepted.
+static BOOL int8ConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
+                           std::uint32_t reduction, NSURL *modelRoot,
+                           ANEDiagnosticEngine *diagnostics, NSData **codes,
+                           std::vector<double> *scales) {
+    ANEGraphOperation *producer = weight.producer;
+    ANEGraphArgument *data = producer.attributes[@"quantized_data"];
+    long long axis = -1;
+    std::vector<double> zeroPoints;
+    if (data.kind != ANEGraphArgumentKindCall ||
+        data.calleeValueType.elementType != ANEElementTypeInt8 ||
+        ![data.calleeValueType.shape isEqualToArray:weight.type.shape] ||
+        !int32Literal(producer.attributes[@"axis"], &axis) || axis != 0 ||
+        !numberList(producer.attributes[@"zero_point"], &zeroPoints) ||
+        (zeroPoints.size() != 1 && zeroPoints.size() != outputs) ||
+        !numberList(producer.attributes[@"scale"], scales) ||
+        (scales->size() != 1 && scales->size() != outputs))
+        return reject(diagnostics,
+            @"H17 int8 conv weights need constexpr_affine_dequantize with int8 data, axis 0, and one or Cout scales and zero points",
+            producer, convDiagnostic());
+    for (double zero : zeroPoints)
+        if (zero != 0)
+            return reject(diagnostics, @"H17 int8 conv weights need zero points of 0",
+                          producer, convDiagnostic());
+    *codes = [ANEBlobResolver loadConstantForOperation:producer
+        expectedBytes:static_cast<NSUInteger>(outputs) * reduction
+        modelRoot:modelRoot diagnostics:diagnostics];
+    return *codes != nil;
+}
+
+static BOOL dequantizedWeight(ANEGraphValue *weight) {
+    return [weight.producer.operationName isEqualToString:@"constexpr_affine_dequantize"];
+}
+
+/// A `constexpr_affine_dequantize` whose result is used only as conv
+/// weights: a constant the conv encodes, not an operation of its own.
+static BOOL convWeightOnly(ANEGraphOperation *operation, ANEGraphFunction *function) {
+    if (![operation.operationName isEqualToString:@"constexpr_affine_dequantize"] ||
+        operation.results.count != 1) return NO;
+    ANEGraphValue *value = operation.results[0];
+    if ([function.returnValues containsObject:value]) return NO;
+    BOOL used = NO;
+    for (ANEGraphOperation *consumer in function.operations) {
+        if (!operationUsesValue(consumer, value)) continue;
+        if (![consumer.operationName isEqualToString:@"conv"] ||
+            consumer.operands[@"weight"].value != value) return NO;
+        for (NSString *key in consumer.operands)
+            if (![key isEqualToString:@"weight"] &&
+                consumer.operands[key].value == value) return NO;
+        used = YES;
+    }
+    return used;
+}
+
 struct H13ConvPlan {
     ane::h13::ConvShape shape;
     ANEGraphValue *weight;
@@ -2221,6 +2310,36 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         const std::uint32_t reduction = convolution.shape.input.channels /
             convolution.shape.groups * convolution.shape.kernel *
             convolution.shape.kernelWidth;
+        if (gConvGeneration && dequantizedWeight(convolution.weight)) {
+            NSData *codes = nil;
+            ane::h16::Int8Weights quantized;
+            if (gConvGeneration != 17)
+                return reject(diagnostics, @"int8 conv weights are encoded for H17 only",
+                              operation, convDiagnostic());
+            if (!int8ConvWeight(convolution.weight, convolution.shape.output.channels,
+                                reduction, modelRoot, diagnostics, &codes,
+                                &quantized.scales))
+                return NO;
+            NSData *biasData = nil;
+            if (convolution.bias) {
+                biasData = perChannelConstantData(convolution.bias,
+                    convolution.shape.output.channels, modelRoot, diagnostics,
+                    resolvedConstants);
+                if (!biasData) return NO;
+            }
+            quantized.codes = static_cast<const std::int8_t *>(codes.bytes);
+            quantized.count = codes.length;
+            ane::h16::Layer layer;
+            program = ane::h16::encodeConvInt8(convGeneration(), convolution.shape,
+                quantized, static_cast<const std::uint8_t *>(biasData.bytes),
+                biasData.length, &layer);
+            gConvLayers.push_back(layer);
+            *inputsOut = @[x];
+            *constantInputOut = nil;
+            *constantDataOut = nil;
+            *manifestOperationOut = name;
+            return YES;
+        }
         NSData *weights = resolvedConstants[convolution.weight.name];
         if (!weights) {
             weights = [ANEBlobResolver loadConstantForOperation:convolution.weight.producer
@@ -3169,7 +3288,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
     NSMutableArray<ANEGraphOperation *> *sourceOperations = [NSMutableArray array];
     for (ANEGraphOperation *candidate in function.operations)
-        if (![candidate.operationName isEqualToString:@"const"])
+        if (![candidate.operationName isEqualToString:@"const"] &&
+            !(gConvGeneration == 17 && convWeightOnly(candidate, function)))
             [sourceOperations addObject:candidate];
     if (!sourceOperations.count)
         return reject(diagnostics, @"H13 requires at least one operation");
@@ -3181,7 +3301,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 H13ConvPlan plan{};
                 if (!convParityPlan(candidate, &plan))
                     return reject(diagnostics, @"H16G/H17 conv requires rank-4 batch-one fp16 SAME, zero explicit pads and unit dilation", candidate, convDiagnostic());
-                const auto refusal=ane::h16::executableRefusal(plan.shape);
+                const auto refusal=dequantizedWeight(plan.weight)
+                    ? ane::h16::int8ConvRefusal(convGeneration(), plan.shape)
+                    : ane::h16::executableRefusal(plan.shape);
                 if (!refusal.empty())
                     return reject(diagnostics, [NSString stringWithUTF8String:refusal.c_str()], candidate, convDiagnostic());
                 ConvPostFusion fusion{};
