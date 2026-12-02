@@ -1632,13 +1632,19 @@ static BOOL storedValue(ANEElementType type, double *value) {
     return *value >= low && *value <= high;
 }
 
-/// A constant argument of an operation: the attribute itself, or the `val`
-/// of the `const` operation that feeds the operand (iOS18 constexpr ops).
+/// Whether an operation binds `name` at all, as an attribute or an input.
+static BOOL bindsArgument(ANEGraphOperation *operation, NSString *name) {
+    return operation.attributes[name] || operation.arguments[name];
+}
+
+/// A constant argument of an operation: an attribute, a literal input
+/// binding, or the `val` of the `const` operation that feeds the input
+/// (iOS18 constexpr ops). nil when the binding is not a constant.
 static ANEGraphArgument *constantArgument(ANEGraphOperation *operation, NSString *name) {
     if (ANEGraphArgument *attribute = operation.attributes[name]) return attribute;
-    ANEGraphArgument *operand = operation.operands[name];
-    ANEGraphOperation *producer = operand.kind == ANEGraphArgumentKindValue
-        ? operand.value.producer : nil;
+    ANEGraphArgument *argument = operation.arguments[name];
+    if (argument.kind != ANEGraphArgumentKindValue) return argument;
+    ANEGraphOperation *producer = argument.value.producer;
     return [producer.operationName isEqualToString:@"const"] ? producer.attributes[@"val"] : nil;
 }
 
@@ -1670,10 +1676,15 @@ static BOOL constantValues(ANEGraphArgument *argument, NSURL *modelRoot,
         element = type.elementType;
         shape = type.shape;
     }
+    // At most 2^28 elements, so the count and its packed bit length cannot wrap.
     std::size_t count = 1;
-    for (NSNumber *dimension in shape) count *= dimension.unsignedIntegerValue;
+    for (NSNumber *dimension in shape) {
+        const std::size_t size = dimension.unsignedIntegerValue;
+        if (!size || size > (std::size_t(1) << 28) / count) return NO;
+        count *= size;
+    }
     const unsigned bits = storedBits(element);
-    if (!bits || !count) return NO;
+    if (!bits) return NO;
     *elementOut = element;
     *shapeOut = shape;
     double value = 0;
@@ -1776,35 +1787,36 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
     std::vector<double> data, zero, scale, palette;
     BOOL ok = NO;
     if ([name isEqualToString:@"constexpr_affine_dequantize"]) {
-        ok = constantValues(producer.attributes[@"quantized_data"], modelRoot, diagnostics,
+        ok = constantValues(constantArgument(producer, @"quantized_data"), modelRoot, diagnostics,
                             producer.range, &dataType, &shape, &data) &&
              (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8) &&
              [shape isEqualToArray:weight.type.shape] &&
-             axisZero(producer.attributes[@"axis"]) &&
-             constantValues(producer.attributes[@"zero_point"], modelRoot, diagnostics,
+             axisZero(constantArgument(producer, @"axis")) &&
+             constantValues(constantArgument(producer, @"zero_point"), modelRoot, diagnostics,
                             producer.range, &type, &shape, &zero) &&
              type == dataType && perOutputShape(shape, 1, outputs, zero.size()) &&
-             constantValues(producer.attributes[@"scale"], modelRoot, diagnostics,
+             constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
                             producer.range, &type, &shape, &scale) &&
              (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
              perOutputShape(shape, 1, outputs, scale.size());
     } else if ([name isEqualToString:@"constexpr_blockwise_shift_scale"]) {
-        ANEGraphArgument *offset = constantArgument(producer, @"offset");
+        NSArray<NSNumber *> *scaleShape = nil;
         ok = constantValues(constantArgument(producer, @"data"), modelRoot, diagnostics,
                             producer.range, &dataType, &shape, &data) &&
              (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8 ||
               dataType == ANEElementTypeInt4 || dataType == ANEElementTypeUInt4) &&
              [shape isEqualToArray:weight.type.shape] &&
              constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
-                            producer.range, &type, &shape, &scale) &&
+                            producer.range, &type, &scaleShape, &scale) &&
              (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
-             perOutputShape(shape, weight.type.shape.count, outputs, scale.size()) &&
-             (!offset || (constantValues(offset, modelRoot, diagnostics, producer.range,
-                                         &type, &shape, &zero) &&
-                          type == dataType &&
-                          perOutputShape(shape, weight.type.shape.count, outputs, zero.size())));
+             perOutputShape(scaleShape, weight.type.shape.count, outputs, scale.size()) &&
+             // The offset, when bound, has the data type and the scale's shape.
+             (!bindsArgument(producer, @"offset") ||
+              (constantValues(constantArgument(producer, @"offset"), modelRoot, diagnostics,
+                              producer.range, &type, &shape, &zero) &&
+               type == dataType && [shape isEqualToArray:scaleShape]));
     } else if ([name isEqualToString:@"constexpr_lut_to_dense"]) {
-        ok = !producer.attributes[@"vector_axis"] && !producer.operands[@"vector_axis"] &&
+        ok = !bindsArgument(producer, @"vector_axis") &&
              constantValues(constantArgument(producer, @"indices"), modelRoot, diagnostics,
                             producer.range, &dataType, &shape, &data) &&
              (dataType == ANEElementTypeUInt1 || dataType == ANEElementTypeUInt2 ||

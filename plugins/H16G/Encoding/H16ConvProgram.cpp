@@ -2204,6 +2204,8 @@ h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
         for (std::uint16_t h : w.palette)
             if (!finiteHalf(h)) throw std::invalid_argument("palette entries must be finite fp16");
     } else {
+        if (!w.palette.empty())
+            throw std::invalid_argument("integer quantized conv takes no palette");
         if (w.scales.size()!=1 && w.scales.size()!=cout)
             throw std::invalid_argument("quantized conv needs one scale or one per output channel");
         for (double scale : w.scales)

@@ -184,6 +184,51 @@
     return YES;
 }
 
+/// uint8 and the sub-byte integer types hold quantized weight codes only:
+/// constants read by a constexpr weight operation, never runtime tensors.
+static BOOL weightCodeType(ANEValueType *type) {
+    switch (type.elementType) {
+    case ANEElementTypeUInt8: case ANEElementTypeInt4: case ANEElementTypeUInt4:
+    case ANEElementTypeUInt1: case ANEElementTypeUInt2: case ANEElementTypeUInt3:
+    case ANEElementTypeUInt6: return YES;
+    default: return NO;
+    }
+}
+
+static BOOL readsWeightCodes(NSString *name) {
+    return [name isEqualToString:@"constexpr_affine_dequantize"] ||
+           [name isEqualToString:@"constexpr_blockwise_shift_scale"] ||
+           [name isEqualToString:@"constexpr_lut_to_dense"];
+}
+
++ (BOOL)verifyWeightCodeTypes:(ANEGraphFunction *)function
+                  diagnostics:(ANEDiagnosticEngine *)diagnostics {
+    const ANESourceRange start = ANESourceRangeMake(ANESourceLocationMake(0, 1, 1),
+                                                    ANESourceLocationMake(0, 1, 1));
+    NSString *message = @"uint8, int4, uint4, uint1, uint2, uint3 and uint6 are supported only "
+                        @"for constants read by constexpr weight operations";
+    for (ANEGraphValue *value in [function.inputs arrayByAddingObjectsFromArray:function.returnValues])
+        if (weightCodeType(value.type)) {
+            [diagnostics emitSeverity:ANEDiagnosticSeverityError
+                code:@"ane.verify.weight-code-type" message:message range:start];
+            return NO;
+        }
+    for (ANEGraphOperation *operation in function.operations) {
+        BOOL bad = NO;
+        if (![operation.operationName isEqualToString:@"const"])
+            for (ANEGraphValue *result in operation.results) bad |= weightCodeType(result.type);
+        if (!readsWeightCodes(operation.operationName))
+            for (ANEGraphArgument *operand in operation.operands.allValues)
+                bad |= weightCodeType(operand.value.type);
+        if (bad) {
+            [self emit:diagnostics code:@"ane.verify.weight-code-type"
+                message:message operation:operation];
+            return NO;
+        }
+    }
+    return YES;
+}
+
 + (BOOL)verifyModule:(ANEGraphModule *)module
           diagnostics:(ANEDiagnosticEngine *)diagnostics {
     NSSet<NSString *> *versions = [NSSet setWithArray:@[@"1", @"1.3"]];
@@ -219,6 +264,7 @@
         for (ANEGraphOperation *operation in function.operations)
             if (![self verifyOperation:operation diagnostics:diagnostics])
                 return NO;
+        if (![self verifyWeightCodeTypes:function diagnostics:diagnostics]) return NO;
     }
     return YES;
 }
