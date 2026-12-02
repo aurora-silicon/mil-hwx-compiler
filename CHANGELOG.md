@@ -4,6 +4,14 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: emit constant-weight `matmul` with `transpose_y = true` at the 36
+  decoded oracle points (rows 1, 2, 8, 64; reduction and columns 256, 512,
+  1024). Task words come from `research/oracles/h17/matmul_*_ty1.json`
+  through `generate_h14_templates.py`; the H14 matvec packer fills the
+  `__KERN_0` kernel table, whose bytes equal the H14 constant section in all
+  36 cases. Task words, descriptors and kernel hashes match all 36 oracles.
+  Off-point shapes, `transpose_y = false` and `linear` are refused as
+  `h17.outside-parity-envelope`. Byte parity only; not yet run on a device.
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are

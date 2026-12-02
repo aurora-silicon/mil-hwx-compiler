@@ -139,14 +139,18 @@ Program encodeElementwise(Generation generation, BinaryOperation operation,
                           std::uint16_t scalarBits = 0x3800);
 Program encodeElementwise(Generation generation, UnaryOperation operation,
                           ElementwiseShape shape);
-/// True when the decoded Apple corpus covers this matmul geometry as one
-/// two-task H14 program.
-bool supportsMatvecParity(MatvecShape shape);
-/// Encodes Apple's two-task H14 matvec form. `weights` is the
-/// [columns, reduction] row-major fp16 constant, exactly the bytes the MIL
-/// blob reference resolves to.
+/// True when the decoded `generation` corpus covers this matmul geometry as
+/// one two-task program. H18 has decoded matmul oracles but no encoder table.
+bool supportsMatvecParity(MatvecShape shape,
+                          Generation generation = Generation::H14);
+/// Encodes Apple's two-task matvec form. `weights` is the [columns, reduction]
+/// row-major fp16 constant, exactly the bytes the MIL blob reference resolves
+/// to. H17 carries the same packed bytes in its __KERN_0 kernel table and a
+/// zero constant section (36 of 36 decoded H17 kernel sections hash equal to
+/// the H14 constant section of the same case).
 Program encodeMatvecParity(MatvecShape shape, const std::uint8_t *weights,
-                           std::size_t weightBytes);
+                           std::size_t weightBytes,
+                           Generation generation = Generation::H14);
 /// Apple's constant-section permutation for a [columns, reduction] fp16
 /// weight, proven byte-for-byte by research/mint_h14_matvec_probes.py.
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
