@@ -256,7 +256,12 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
     // Measured generation delta (r2): standalone depthwise C256 28->14.
     if (!h17 && dw && s.stride==2 && s.input.channels==256) r[0x3c]=0x233300;
     if (linked && !first && !last) r[0x3c] |= 0x1100;
-    if (h17 && s.kernel==3 && s.groups==1 && s.input.channels==64)
+    // wide3x3 (bit 27): the measured dense 3x3 C64 layer. Quantized weights
+    // keep it only for signed codes and palettes without zero points.
+    const bool unsignedCodes=layer.quant.enabled &&
+        (layer.quant.kind==U32(QuantFormat::UInt8) || layer.quant.kind==U32(QuantFormat::UInt4));
+    if (h17 && s.kernel==3 && s.groups==1 && s.input.channels==64 &&
+        !(layer.quant.enabled && (layer.quant.zeroPoints || unsignedCodes)))
         r[0x3c] |= 1u<<27;
     U32 ocg=0;
     if (p.ocg >= 0) ocg=U32(p.ocg);
@@ -2166,8 +2171,8 @@ bool finiteHalf(std::uint16_t h) { return (h&0x7c00)!=0x7c00; }
 std::string quantConvRefusal(Generation gen, ConvShape s) {
     if (gen!=Generation::H17) return "quantized conv weights are encoded for H17 only";
     if (auto why=executableRefusal(s); !why.empty()) return why;
-    if (s.kernel!=1 || s.kernelWidth!=1 || s.stride!=1 || s.groups!=1)
-        return "quantized conv weights cover dense 1x1 stride-1 layers only";
+    if (s.kernel!=s.kernelWidth || (s.kernel!=1 && s.kernel!=3) || s.stride!=1 || s.groups!=1)
+        return "quantized conv weights cover dense 1x1 and 3x3 stride-1 layers only";
     const Schedule *p=schedule(s);
     const U32 lanes=s.output.channels/16;
     const U32 cap=std::max(s.input.height,s.input.width)<=8 ? 32 : 16;
@@ -2181,14 +2186,15 @@ h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
                              Layer *layerOut) {
     if (auto why=quantConvRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
     const U32 cin=s.input.channels, cout=s.output.channels, lanes=cout/16;
+    const U32 taps=s.kernel*s.kernelWidth;
     const bool palette=w.format==QuantFormat::Palette;
     const bool wide=w.format==QuantFormat::Int8 || w.format==QuantFormat::UInt8;
     const bool signedCodes=w.format==QuantFormat::Int8 || w.format==QuantFormat::Int4;
     if (palette ? (w.bits!=1 && w.bits!=2 && w.bits!=4 && w.bits!=6 && w.bits!=8)
                 : w.bits!=(wide ? 8u : 4u))
         throw std::invalid_argument("quantized conv code width does not match its format");
-    if (!w.codes || w.count!=std::size_t(cout)*cin)
-        throw std::invalid_argument("quantized conv needs Cout*Cin weight codes");
+    if (!w.codes || w.count!=std::size_t(cout)*cin*taps)
+        throw std::invalid_argument("quantized conv needs Cout*Cin*k*k weight codes");
     // A code fits its width: unsigned below 2^bits; signed 4-bit as the
     // two's complement byte of -8..7.
     const auto fits=[&](std::uint8_t c) {
@@ -2278,14 +2284,14 @@ h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
     }
     // Chunk of NE i, outputs [i*lanes, (i+1)*lanes): the decode table (4-bit)
     // or palette, padded to 64 bytes; then [scale row][folded bias row]
-    // [zero-point row][codes by input channel, lane fastest, packed LSB first
-    // at the code width], padded to 64 bytes.
+    // [zero-point row][codes by input channel, then tap, lane fastest, packed
+    // LSB first at the code width], padded to 64 bytes.
     std::vector<std::uint8_t> table;
     if (w.format==QuantFormat::Int4) table={0,1,2,3,4,5,6,7,248,249,250,251,252,253,254,255};
     if (w.format==QuantFormat::UInt4) for (unsigned v=0; v<16; ++v) table.push_back(std::uint8_t(v));
     if (palette) for (std::uint16_t h : w.palette) { table.push_back(std::uint8_t(h)); table.push_back(std::uint8_t(h>>8)); }
     table.resize(align64(U32(table.size())),0);
-    const std::size_t codeBits=std::size_t(cin)*lanes*w.bits;
+    const std::size_t codeBits=std::size_t(cin)*taps*lanes*w.bits;
     const U32 chunk=align64(U32(table.size()) + (q.perLaneScale ? 2*lanes : 0) + (bias ? 2*lanes : 0) +
                             (q.zeroPoints ? lanes : 0) + U32((codeBits+7)/8));
     if (chunk>0x10000) throw std::invalid_argument("quantized conv kernel chunk exceeds 64 KiB");
@@ -2301,11 +2307,12 @@ h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
         if (q.zeroPoints) for (U32 k=0; k<lanes; ++k) constants[at++]=w.zeroPoints[first+k];
         std::size_t bit=0;
         for (U32 c=0; c<cin; ++c)
-            for (U32 k=0; k<lanes; ++k) {
-                const U32 code=w.codes[std::size_t(first+k)*cin+c] & ((1u<<w.bits)-1);
-                for (unsigned b=0; b<w.bits; ++b, ++bit)
-                    if (code>>b & 1) constants[at+bit/8]|=std::uint8_t(1u<<(bit%8));
-            }
+            for (U32 t=0; t<taps; ++t)
+                for (U32 k=0; k<lanes; ++k) {
+                    const U32 code=w.codes[(std::size_t(first+k)*cin+c)*taps+t] & ((1u<<w.bits)-1);
+                    for (unsigned b=0; b<w.bits; ++b, ++bit)
+                        if (code>>b & 1) constants[at+bit/8]|=std::uint8_t(1u<<(bit%8));
+                }
     }
     layer.kernelChunks.fill(chunk);
     auto p=standaloneConv(gen,layer,std::move(constants));
