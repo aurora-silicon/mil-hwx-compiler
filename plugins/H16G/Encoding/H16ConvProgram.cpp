@@ -1672,7 +1672,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                   first ? kDispatchLimitFirst : (last ? kDispatchLimitFinal :
                       (h17 ? kDispatchLimitMiddleH17 : kDispatchLimitMiddleH16G)),
                   0,0,last ? 0u : 0x1fffffffu,last ? 0x00050009u : 0x00050001u};
-        r[0x5500]=(i+1)<<16 | (last ? 0x2c0 : 0x240);
+        // Keep KernelDMA's sparse bit from task(): stride-2 coefficients stay
+        // sparse in the chain (same rule as linkMobileNetL2).
+        r[0x5500]=(i+1)<<16 | (last ? 0x2c0 : 0x240) | (r[0x5500] & 0x20);
         for (unsigned k=0;k<16;++k) r[0x5520+4*k]=i<<16 | 0x21;
         const U32 region=scratchRegionBytes;
         if (!first) {
