@@ -310,6 +310,9 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
         r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
         r[0x4910]=0x3c00;
     }
+    // Fused activation table (vane neOp lut bit 17; neScale keeps the 1.0
+    // pre-scale already in 0x4910).
+    if (layer.lut) r[0x4904]=(r[0x4904]&~0x10000u) | 0x20000u;
     if (first) {
         r[0x4d00]=0x21; r[0x4d08]=0xce;
         r[0x4d10]=r[0x4d14]=0;
@@ -2320,6 +2323,56 @@ h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
     auto p=standaloneConv(gen,layer,std::move(constants));
     if (layerOut) *layerOut=layer;
     return p;
+}
+// Fused clip activation. Table layout (64 fp16 words: lo, hi, outLo, outHi,
+// 33 samples, left slope and intercept, right slope and intercept, k 0x40,
+// mode 0x0001, 21 zero words) and the neOp lut bit follow aurora-silicon/vane
+// 5d9e6f9 (Vane/Lut.lean buildLutTable .clip/.relu6, Vane/Conv.lean
+// packConvKernelChunks and lowerConvTask):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi) {
+    if (lo==0x8000) lo=0;
+    if (hi==0x8000) hi=0;
+    if (!finiteHalf(lo) || !finiteHalf(hi) || halfValue(lo)>halfValue(hi))
+        throw std::invalid_argument("fused clip needs finite fp16 bounds with lo <= hi");
+    // The flat sample value: clip(0).
+    const std::uint16_t f0=halfValue(lo)>0 ? lo : halfValue(hi)<0 ? hi : 0;
+    std::array<std::uint16_t,64> words{};
+    words[0]=lo; words[1]=hi; words[2]=lo; words[3]=hi;
+    for (unsigned i=0; i<33; ++i) words[4+i]=f0;
+    words[37]=0x3c00; words[38]=0; words[39]=0x3c00; words[40]=0;
+    words[41]=0x40; words[42]=0x0001;
+    std::array<std::uint8_t,128> out{};
+    for (unsigned i=0; i<64; ++i) { out[2*i]=std::uint8_t(words[i]); out[2*i+1]=std::uint8_t(words[i]>>8); }
+    return out;
+}
+h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
+                         std::uint16_t lo, std::uint16_t hi) {
+    if (gen!=Generation::H17) throw std::invalid_argument("fused clip is encoded for H17 only");
+    if (layer.quant.enabled) throw std::invalid_argument("fused clip needs fp16 conv weights");
+    if (layer.relu || layer.lut) throw std::invalid_argument("conv already has a fused activation");
+    const auto table=clipLutTable(lo,hi);
+    auto sizes=layer.kernelChunks[0] ? layer.kernelChunks : chunks(layer.shape,true);
+    std::size_t total=0;
+    for (U32 n : sizes) total+=n;
+    if (total!=p.constants.size()) throw std::logic_error("conv kernel disagrees with its chunk table");
+    std::vector<std::uint8_t> constants;
+    constants.reserve(total+16*table.size());
+    std::size_t at=0;
+    for (U32 &n : sizes) {
+        const std::size_t old=n;
+        if (n) {
+            constants.insert(constants.end(),table.begin(),table.end());
+            n+=U32(table.size());
+            if (n>0x10000) throw std::invalid_argument("conv kernel chunk with the clip table exceeds 64 KiB");
+        }
+        constants.insert(constants.end(),p.constants.begin()+std::ptrdiff_t(at),
+                         p.constants.begin()+std::ptrdiff_t(at+old));
+        at+=old;
+    }
+    layer.kernelChunks=sizes;
+    layer.lut=true;
+    return standaloneConv(gen,layer,std::move(constants));
 }
 void fuseRelu(h13::Program &p) {
     // Repack through the descriptor's register record; do not scan arbitrary

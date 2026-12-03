@@ -27,6 +27,9 @@ struct Layer {
         std::uint16_t scaleExponent = 0; // 0x4910[31:16]
         std::uint16_t biasShift = 0;     // 0x490c[31:16]
     } quant{};
+    // Fused activation table (H17 clip / ReLU6): 128 bytes in front of every
+    // kernel chunk, enabled by 0x4904 bit 17 in place of the ReLU bit.
+    bool lut = false;
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -323,4 +326,13 @@ h13::Program linkMobileNetL2(Generation generation,
                              MobileNetL2Variant variant,
                              std::vector<h13::LinkedLayer> *layout);
 void fuseRelu(h13::Program &program);
+/// The 128-byte NE activation table of clip(lo, hi) (fp16 bits; ReLU6 is
+/// clip(0, 6)): piecewise linear, identity between the bounds.
+std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi);
+/// Re-encodes a standalone H17 fp16 conv with clip(lo, hi) fused: the table
+/// goes in front of each kernel chunk of `program`, and `layer` (the
+/// program's layer, also used by linked chains) gains the table and the
+/// larger chunk sizes.
+h13::Program fuseClipLut(Generation generation, const h13::Program &program,
+                         Layer &layer, std::uint16_t lo, std::uint16_t hi);
 }

@@ -3516,11 +3516,13 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (!refusal.empty())
                     return reject(diagnostics, [NSString stringWithUTF8String:refusal.c_str()], candidate, convDiagnostic());
                 ConvPostFusion fusion{};
+                // H17 fuses clip (ReLU6) as an activation table on fp16 weights.
                 if (convPostOperation(sourceOperations, candidate,
-                        function.returnValues, &fusion) && !fusion.clip)
+                        function.returnValues, &fusion) &&
+                    (!fusion.clip || (gConvGeneration == 17 && !quantizedWeight(plan.weight))))
                     [fused addObject:fusion.consumer];
             } else if (![fused containsObject:candidate]) {
-                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU", candidate, convDiagnostic());
+                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights)", candidate, convDiagnostic());
             }
         }
     }
@@ -4811,7 +4813,13 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         ane::h13::PostOperation::Relu);
                     manifestOperation = @"conv+relu";
                 } else if (clipBounds) {
-                    ane::h13::fuseConvClip(program,
+                    if (gConvGeneration) {
+                        if (gConvLayers.empty())
+                            throw std::logic_error("fused clip has no conv layer");
+                        program = ane::h16::fuseClipLut(convGeneration(), program,
+                            gConvLayers.back(), clipBounds[0].unsignedShortValue,
+                            clipBounds[1].unsignedShortValue);
+                    } else ane::h13::fuseConvClip(program,
                         clipBounds[0].unsignedShortValue,
                         clipBounds[1].unsignedShortValue);
                     manifestOperation = @"conv+clip";
