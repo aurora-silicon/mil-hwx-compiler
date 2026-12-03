@@ -4876,6 +4876,18 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         operation);
                 inputSliceElements = inputPhysicalElements = elements;
                 outputSliceElements = outputPhysicalElements = elements;
+            } else if (pePool) {
+                NSUInteger elements = 0;
+                if (!tensorElementCount(operation.operands[@"x"].value, &elements))
+                    return reject(diagnostics,
+                        @"H17 pool input must have a positive static shape",
+                        operation);
+                inputSliceElements = inputPhysicalElements = elements;
+                if (!tensorElementCount(operation.results[0], &elements))
+                    return reject(diagnostics,
+                        @"H17 pool result must have a positive static shape",
+                        operation);
+                outputSliceElements = outputPhysicalElements = elements;
             } else if ([binaryNames containsObject:operation.operationName]) {
                 NSUInteger elements = 0;
                 if (tensorElementCount(operation.results[0], &elements)) {
@@ -4957,7 +4969,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     }
                 } else if (batched) {
                     inputOffset = outputOffset = 0;
-                } else if (parity || broadcast || normalization || convolution || peBinary) {
+                } else if (parity || broadcast || normalization || convolution || peBinary ||
+                           pePool) {
                     outputOffset =
                         [[outputBaseOffsets objectForKey:operation] unsignedIntegerValue];
                 } else if (!tiled && !booleanLowered && !linearParity &&
