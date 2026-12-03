@@ -819,6 +819,14 @@ static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
         return reject(diagnostics, [NSString stringWithFormat:
             @"%@ matmul requires a runtime fp16 x, a constant rank-2 weight matching its transpose flag, and a matching output shape",
             target.name], operation, code(target, @"unsupported-program"));
+    // The 36 decoded H17 matmul objects are all rank 2, so a batched x must
+    // not flatten its leading dimensions into the decoded row counts.
+    if (target.generation == ane::h14::Generation::H17 &&
+        (x.type.shape.count != 2 || operation.results[0].type.shape.count != 2))
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ matmul supports only rank-2 x and output, not rank %lu",
+            target.name, (unsigned long)x.type.shape.count], operation,
+            code(target, @"outside-parity-envelope"));
     ane::h14::MatvecShape candidate{static_cast<std::uint32_t>(rows),
         static_cast<std::uint32_t>(reduction),
         static_cast<std::uint32_t>(columns)};
