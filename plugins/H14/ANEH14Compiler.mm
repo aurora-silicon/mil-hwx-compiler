@@ -926,8 +926,9 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                     target:targetName format:format outputDirectory:directory
                     schedule:schedule diagnostics:diagnostics error:error];
     // An H17 two-source op outside the decoded templates takes the formula
-    // PE task of the convolution backend.
-    if (target.generation == ane::h14::Generation::H17) {
+    // PE task of the convolution backend (per-op, one result).
+    if (target.generation == ane::h14::Generation::H17 &&
+        [schedule isEqualToString:@"per-op"] && function.returnValues.count == 1) {
         NSMutableArray<ANEGraphOperation *> *operations = [NSMutableArray array];
         for (ANEGraphOperation *operation in function.operations)
             if (![operation.operationName isEqualToString:@"const"])
@@ -935,15 +936,15 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         ANEGraphOperation *only = operations.count == 1 ? operations[0] : nil;
         ANEGraphValue *x = only.operands[@"x"].value, *y = only.operands[@"y"].value;
         ane::h14::ElementwiseShape shape{}, shapeY{}, result{};
-        ane::h14::BinaryOperation binary{};
+        H14ParityPlan templated{};
         if (only && [@[@"add", @"sub", @"mul", @"maximum", @"minimum"]
                         containsObject:only.operationName] &&
-            binaryEncoding(only.operationName, &binary) && x && y &&
+            function.returnValues[0] == only.results[0] && x && y &&
             !constantValue(x) && !constantValue(y) &&
             elementwiseShape(x, &shape) && elementwiseShape(y, &shapeY) &&
             elementwiseShape(only.results[0], &result) &&
             sameShape(shape, shapeY) && sameShape(shape, result) &&
-            !ane::h14::supportsElementwise(target.generation, binary, shape, shape, false))
+            !parityPlan(only, target.generation, &templated))
             return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                 target:targetName format:format outputDirectory:directory
                 schedule:schedule diagnostics:diagnostics error:error];

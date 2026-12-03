@@ -2385,29 +2385,33 @@ h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
 // (plugins/H17/H17ElementwiseTemplates.inc), which this formula reproduces.
 namespace {
 U32 ceilLog2(U32 n) { U32 k=0; while ((std::uint64_t(1)<<k)<n) ++k; return k; }
+// 64-bit so a large shape cannot wrap below the 2 MiB L2 check; the
+// refusal keeps every register value well inside 32 bits.
 struct PeGeometry {
-    U32 k=0, m=0, tile=0, row=0, rowBytes=0, rowStride=0, source2=0, result=0,
-        dmaRow=0, dmaPlane=0, l2Bytes=0;
+    std::uint64_t k=0, m=0, tile=0, row=0, rowBytes=0, rowStride=0, source2=0,
+        result=0, dmaRow=0, dmaPlane=0, l2Bytes=0;
 };
 PeGeometry peGeometry(h13::ElementwiseShape s) {
     PeGeometry g;
+    using U64=std::uint64_t;
     g.k=std::max<U32>(4,ceilLog2(s.width));
     g.tile=s.height;
-    g.m=std::min<U32>(8-std::min<U32>(g.k,8),ceilLog2(g.tile));
-    const U32 strip=std::max<U32>(1u<<std::min<U32>(g.k,8),32);
-    g.row=2*std::min<U32>((s.width+7)&~7u,strip);
-    g.rowBytes=s.channels*g.row;
+    g.m=std::min<U64>(8-std::min<U64>(g.k,8),ceilLog2(s.height));
+    const U64 strip=std::max<U64>(U64(1)<<std::min<U64>(g.k,8),32);
+    g.row=2*std::min<U64>((U64(s.width)+7)&~U64(7),strip);
+    g.rowBytes=U64(s.channels)*g.row;
     // Rows of all channels that are a multiple of 1 KiB step 32 bytes
     // further, of 512 bytes 16 bytes further; no step is below 32 bytes.
-    const U32 pad=g.rowBytes%0x400==0 ? 0x20 : (g.rowBytes%0x200==0 ? 0x10 : 0);
-    g.rowStride=std::max<U32>(g.rowBytes+pad,0x20);
+    const U64 pad=g.rowBytes%0x400==0 ? 0x20 : (g.rowBytes%0x200==0 ? 0x10 : 0);
+    g.rowStride=std::max<U64>(g.rowBytes+pad,0x20);
     g.source2=g.tile*g.rowStride;
-    if (g.source2%0x400<0x40) g.source2=(g.source2&~0x3ffu)+0x40;
+    if (g.source2%0x400<0x40) g.source2=(g.source2&~U64(0x3ff))+0x40;
     g.result=g.source2+g.tile*g.rowStride;
-    g.dmaRow=align64(2*s.width);
+    g.dmaRow=(2*U64(s.width)+63)&~U64(63);
     g.dmaPlane=s.height*g.dmaRow;
     // Direct result ring: max(2 KiB, min(C, 4) rows of the tile), 64-aligned.
-    g.l2Bytes=g.result+align64(std::max<U32>(2048,std::min<U32>(s.channels,4)*g.row*g.tile));
+    const U64 ring=std::max<U64>(2048,std::min<U64>(s.channels,4)*g.row*g.tile);
+    g.l2Bytes=g.result+((ring+63)&~U64(63));
     return g;
 }
 void pePack(Task &t) {
@@ -2425,10 +2429,12 @@ void pePack(Task &t) {
     put({0x4114,0x4118,0x411c,0x4120,0x4124,0x4128,0x412c,0x4130,0x4134,0x4148,0x414c});
     put({0x4500}); put({0x5110,0x5114,0x5138});
     put({0x5900,0x5904,0x5908,0x5918,0x5928,0x592c});
+    // BAR slots follow the HWX binding order x, y, result (6, 7, 8);
+    // Apple's own objects bind the result before y.
     put({0x4d10,0x4d14},0x23000000);
     // Apple's stream carries the source 2 base record twice.
-    put({0x4d28,0x4d2c},0x24000000); put({0x4d28,0x4d2c},0x24000000);
-    put({0x5108,0x510c},0x23800000);
+    put({0x4d28,0x4d2c},0x23800000); put({0x4d28,0x4d2c},0x23800000);
+    put({0x5108,0x510c},0x24000000);
     put({0x4d00},0x22000000); put({0x4d04},0x22000000); put({0x5100},0x22000000);
     if (t.bytes.size()/4 > 0x7ff) throw std::invalid_argument("task exceeds TaskSize");
     t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
@@ -2445,6 +2451,7 @@ std::string peBinaryRefusal(Generation gen, h13::ElementwiseShape s) {
 }
 Task peBinaryTask(Generation gen, PeBinaryOp op, h13::ElementwiseShape s, unsigned taskId) {
     if (auto why=peBinaryRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    if (taskId>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
     const auto g=peGeometry(s);
     Task t;
     t.header={taskId,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
@@ -2452,17 +2459,19 @@ Task peBinaryTask(Generation gen, PeBinaryOp op, h13::ElementwiseShape s, unsign
     r[0x5500]=0x80;
     r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
     r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
-    r[0x0034]=g.tile; r[0x003c]=0x30; r[0x0044]=g.m<<4 | g.k; r[0x004c]=0;
+    r[0x0034]=U32(g.tile); r[0x003c]=0x30; r[0x0044]=U32(g.m<<4 | g.k); r[0x004c]=0;
     r[0x4d08]=0xce; r[0x4d0c]=0xce;
     // A single row or channel leaves that DMA stride at its default.
-    if (s.height>1) { r[0x4d18]=g.dmaRow; r[0x4d30]=g.dmaRow; r[0x5110]=g.dmaRow; }
-    if (s.channels>1) { r[0x4d1c]=g.dmaPlane; r[0x4d34]=g.dmaPlane; r[0x5114]=g.dmaPlane; }
+    const U32 dmaRow=U32(g.dmaRow),dmaPlane=U32(g.dmaPlane);
+    if (s.height>1) { r[0x4d18]=dmaRow; r[0x4d30]=dmaRow; r[0x5110]=dmaRow; }
+    if (s.channels>1) { r[0x4d1c]=dmaPlane; r[0x4d34]=dmaPlane; r[0x5114]=dmaPlane; }
     r[0x4d68]=0x1002031; r[0x4d6c]=0x1002031; r[0x5138]=0x1302031;
     r[0x4104]=0x500172; r[0x4108]=0x500172;
-    r[0x4114]=g.row; r[0x4118]=g.rowStride; r[0x411c]=g.rowBytes; r[0x4120]=g.rowBytes;
-    r[0x4124]=g.source2;
-    r[0x4128]=g.row; r[0x412c]=g.rowStride; r[0x4130]=g.rowBytes; r[0x4134]=g.rowBytes;
-    r[0x4148]=0x50017a; r[0x414c]=g.result;
+    const U32 row=U32(g.row),rowStride=U32(g.rowStride),rowBytes=U32(g.rowBytes);
+    r[0x4114]=row; r[0x4118]=rowStride; r[0x411c]=rowBytes; r[0x4120]=rowBytes;
+    r[0x4124]=U32(g.source2);
+    r[0x4128]=row; r[0x412c]=rowStride; r[0x4130]=rowBytes; r[0x4134]=rowBytes;
+    r[0x4148]=0x50017a; r[0x414c]=U32(g.result);
     r[0x4500]=U32(op);
     r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
     r[0x4d10]=0; r[0x4d14]=0; r[0x4d28]=0; r[0x4d2c]=0; r[0x5108]=0; r[0x510c]=0;
