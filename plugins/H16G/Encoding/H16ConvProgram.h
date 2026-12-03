@@ -335,4 +335,22 @@ std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi);
 /// larger chunk sizes.
 h13::Program fuseClipLut(Generation generation, const h13::Program &program,
                          Layer &layer, std::uint16_t lo, std::uint16_t hi);
+
+/// H17 two-source Planar Engine elementwise op (0x4500 PeOp) on two fp16
+/// tensors of one shape: result = source1 op source2.
+enum class PeBinaryOp : std::uint32_t {
+    Add = 0x00080000, Sub = 0x000c0000, Mul = 0x00080004,
+    Max = 0x00080008, Min = 0x0008000c,
+};
+/// Empty when peBinaryTask covers the shape: H17, W <= 256 (one strip) and
+/// the full-height L2 staging of both sources and the result within 2 MiB.
+std::string peBinaryRefusal(Generation generation, h13::ElementwiseShape shape);
+/// One PE task. The source 1/2 and result bases are BAR-relocated (slots of
+/// surfaces 5, 6 and 4 in a standalone program); taskId fills the
+/// dependency words, as in a chain.
+Task peBinaryTask(Generation generation, PeBinaryOp op, h13::ElementwiseShape shape,
+                  unsigned taskId = 0);
+/// Standalone program: inputs 5 (source 1) and 6 (source 2), output 4.
+h13::Program encodePeBinary(Generation generation, PeBinaryOp op,
+                            h13::ElementwiseShape shape);
 }

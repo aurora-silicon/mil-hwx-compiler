@@ -2374,6 +2374,119 @@ h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
     layer.lut=true;
     return standaloneConv(gen,layer,std::move(constants));
 }
+
+// H17 two-source Planar Engine elementwise task. The register addresses, the
+// PE common, tile and op words, the L2 staging and DMA geometry, the 2 MiB
+// L2 bound and the dependency words follow aurora-silicon/vane 5d9e6f9
+// (Vane/Pe.lean, Vane/Register.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+// The tile width, the L2 row padding, the source 2 base bump, the default
+// words left out and the record order follow the decoded H17 add templates
+// (plugins/H17/H17ElementwiseTemplates.inc), which this formula reproduces.
+namespace {
+U32 ceilLog2(U32 n) { U32 k=0; while ((std::uint64_t(1)<<k)<n) ++k; return k; }
+struct PeGeometry {
+    U32 k=0, m=0, tile=0, row=0, rowBytes=0, rowStride=0, source2=0, result=0,
+        dmaRow=0, dmaPlane=0, l2Bytes=0;
+};
+PeGeometry peGeometry(h13::ElementwiseShape s) {
+    PeGeometry g;
+    g.k=std::max<U32>(4,ceilLog2(s.width));
+    g.tile=s.height;
+    g.m=std::min<U32>(8-std::min<U32>(g.k,8),ceilLog2(g.tile));
+    const U32 strip=std::max<U32>(1u<<std::min<U32>(g.k,8),32);
+    g.row=2*std::min<U32>((s.width+7)&~7u,strip);
+    g.rowBytes=s.channels*g.row;
+    // Rows of all channels that are a multiple of 1 KiB step 32 bytes
+    // further, of 512 bytes 16 bytes further; no step is below 32 bytes.
+    const U32 pad=g.rowBytes%0x400==0 ? 0x20 : (g.rowBytes%0x200==0 ? 0x10 : 0);
+    g.rowStride=std::max<U32>(g.rowBytes+pad,0x20);
+    g.source2=g.tile*g.rowStride;
+    if (g.source2%0x400<0x40) g.source2=(g.source2&~0x3ffu)+0x40;
+    g.result=g.source2+g.tile*g.rowStride;
+    g.dmaRow=align64(2*s.width);
+    g.dmaPlane=s.height*g.dmaRow;
+    // Direct result ring: max(2 KiB, min(C, 4) rows of the tile), 64-aligned.
+    g.l2Bytes=g.result+align64(std::max<U32>(2048,std::min<U32>(s.channels,4)*g.row*g.tile));
+    return g;
+}
+void pePack(Task &t) {
+    t.bytes.clear();
+    for (U32 h : t.header) word(t.bytes,h);
+    const auto put=[&t](std::initializer_list<U32> list, U32 flags=0) {
+        std::vector<U32> addresses;
+        for (U32 a : list) if (t.registers.count(a)) addresses.push_back(a);
+        record(t,addresses,flags);
+    };
+    put({0x5500}); put({0x0004,0x0008,0x000c});
+    put({0x0014,0x0018,0x001c,0x0034,0x003c,0x0044,0x0048,0x004c});
+    put({0x4d08,0x4d0c,0x4d18,0x4d1c,0x4d30,0x4d34}); put({0x4d68,0x4d6c});
+    put({0x4104,0x4108});
+    put({0x4114,0x4118,0x411c,0x4120,0x4124,0x4128,0x412c,0x4130,0x4134,0x4148,0x414c});
+    put({0x4500}); put({0x5110,0x5114,0x5138});
+    put({0x5900,0x5904,0x5908,0x5918,0x5928,0x592c});
+    put({0x4d10,0x4d14},0x23000000);
+    // Apple's stream carries the source 2 base record twice.
+    put({0x4d28,0x4d2c},0x24000000); put({0x4d28,0x4d2c},0x24000000);
+    put({0x5108,0x510c},0x23800000);
+    put({0x4d00},0x22000000); put({0x4d04},0x22000000); put({0x5100},0x22000000);
+    if (t.bytes.size()/4 > 0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
+    store(t.bytes,0,t.header[0]);
+}
+}
+std::string peBinaryRefusal(Generation gen, h13::ElementwiseShape s) {
+    if (gen!=Generation::H17) return "two-source PE tasks are encoded for H17 only";
+    if (!s.channels || !s.height || !s.width || s.channels>0xffff || s.height>0xffff)
+        return "PE tensor dimensions must be 1..65535";
+    if (s.width>256) return "PE elementwise covers widths up to 256 (one strip)";
+    if (peGeometry(s).l2Bytes>0x200000) return "PE elementwise full-height staging exceeds the 2 MiB L2";
+    return {};
+}
+Task peBinaryTask(Generation gen, PeBinaryOp op, h13::ElementwiseShape s, unsigned taskId) {
+    if (auto why=peBinaryRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    const auto g=peGeometry(s);
+    Task t;
+    t.header={taskId,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    auto &r=t.registers;
+    r[0x5500]=0x80;
+    r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
+    r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
+    r[0x0034]=g.tile; r[0x003c]=0x30; r[0x0044]=g.m<<4 | g.k; r[0x004c]=0;
+    r[0x4d08]=0xce; r[0x4d0c]=0xce;
+    // A single row or channel leaves that DMA stride at its default.
+    if (s.height>1) { r[0x4d18]=g.dmaRow; r[0x4d30]=g.dmaRow; r[0x5110]=g.dmaRow; }
+    if (s.channels>1) { r[0x4d1c]=g.dmaPlane; r[0x4d34]=g.dmaPlane; r[0x5114]=g.dmaPlane; }
+    r[0x4d68]=0x1002031; r[0x4d6c]=0x1002031; r[0x5138]=0x1302031;
+    r[0x4104]=0x500172; r[0x4108]=0x500172;
+    r[0x4114]=g.row; r[0x4118]=g.rowStride; r[0x411c]=g.rowBytes; r[0x4120]=g.rowBytes;
+    r[0x4124]=g.source2;
+    r[0x4128]=g.row; r[0x412c]=g.rowStride; r[0x4130]=g.rowBytes; r[0x4134]=g.rowBytes;
+    r[0x4148]=0x50017a; r[0x414c]=g.result;
+    r[0x4500]=U32(op);
+    r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    r[0x4d10]=0; r[0x4d14]=0; r[0x4d28]=0; r[0x4d2c]=0; r[0x5108]=0; r[0x510c]=0;
+    r[0x4d00]=taskId<<16 | 0x21; r[0x4d04]=taskId<<16 | 0x21;
+    r[0x5100]=0x1000000 | taskId<<16 | 0x21;
+    pePack(t);
+    return t;
+}
+h13::Program encodePeBinary(Generation gen, PeBinaryOp op, h13::ElementwiseShape s) {
+    Task t=peBinaryTask(gen,op,s,0);
+    h13::Program p;
+    p.task=streamPrologue(gen);
+    p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
+        const std::uint64_t row=align64(2*shape.width),plane=row*shape.height;
+        const auto bytes=(plane*shape.channels+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
+    };
+    p.inputs={tensor(s,5),tensor(s,6)}; p.output=tensor(s,4);
+    p.formulaBuilt=true;
+    return p;
+}
 void fuseRelu(h13::Program &p) {
     // Repack through the descriptor's register record; do not scan arbitrary
     // payload words for a MAC literal.

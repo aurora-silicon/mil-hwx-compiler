@@ -1219,6 +1219,33 @@ static BOOL constantValue(ANEGraphValue *value) {
     return [value.producer.operationName isEqualToString:@"const"];
 }
 
+/// H17 two-source Planar Engine elementwise op: two runtime fp16 rank-4
+/// operands of the result's own shape, inside the formula envelope.
+static BOOL peBinaryPlan(ANEGraphOperation *operation, ane::h16::PeBinaryOp *op,
+                         ane::h13::ElementwiseShape *shape) {
+    NSString *name = operation.operationName;
+    ane::h16::PeBinaryOp code;
+    if ([name isEqualToString:@"add"]) code = ane::h16::PeBinaryOp::Add;
+    else if ([name isEqualToString:@"sub"]) code = ane::h16::PeBinaryOp::Sub;
+    else if ([name isEqualToString:@"mul"]) code = ane::h16::PeBinaryOp::Mul;
+    else if ([name isEqualToString:@"maximum"]) code = ane::h16::PeBinaryOp::Max;
+    else if ([name isEqualToString:@"minimum"]) code = ane::h16::PeBinaryOp::Min;
+    else return NO;
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ANEGraphValue *y = operation.operands[@"y"].value;
+    ane::h13::ElementwiseShape a{}, b{}, out{};
+    if (operation.arguments.count != 2 || operation.results.count != 1 || !x || !y ||
+        constantValue(x) || constantValue(y) || !elementwiseShape(x, &a) ||
+        !elementwiseShape(y, &b) || !elementwiseShape(operation.results[0], &out) ||
+        a.channels != out.channels || a.height != out.height || a.width != out.width ||
+        b.channels != out.channels || b.height != out.height || b.width != out.width ||
+        !ane::h16::peBinaryRefusal(ane::h16::Generation::H17, out).empty())
+        return NO;
+    if (op) *op = code;
+    if (shape) *shape = out;
+    return YES;
+}
+
 static double decodedFP16(uint16_t bits) {
     const uint16_t exponent = (bits >> 10) & 0x1fu;
     const uint16_t fraction = bits & 0x03ffu;
@@ -2414,6 +2441,17 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     NSData *constantData = nil;
     NSString *manifestOperation = name;
 
+    ane::h16::PeBinaryOp peOperation{};
+    ane::h13::ElementwiseShape peShape{};
+    if (gConvGeneration == 17 && peBinaryPlan(operation, &peOperation, &peShape)) {
+        program = ane::h16::encodePeBinary(convGeneration(), peOperation, peShape);
+        *inputsOut = @[x, y];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
+
     H13BroadcastPlan broadcast{};
     ANEGraphValue *broadcastConstant = nil;
     if (broadcastPlan(operation, synthesizedConstants, preferNative, &broadcast,
@@ -3521,8 +3559,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         function.returnValues, &fusion) &&
                     (!fusion.clip || (gConvGeneration == 17 && !quantizedWeight(plan.weight))))
                     [fused addObject:fusion.consumer];
+            } else if (gConvGeneration == 17 && sourceOperations.count == 1 &&
+                       peBinaryPlan(candidate, nullptr, nullptr)) {
+                // A standalone two-source PE op (add, sub, mul, maximum, minimum).
             } else if (![fused containsObject:candidate]) {
-                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights)", candidate, convDiagnostic());
+                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights, and a standalone same-shape add/sub/mul/maximum/minimum)", candidate, convDiagnostic());
             }
         }
     }
@@ -4584,12 +4625,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             H13NormPlan normalizationPlan{};
             H13BroadcastPlan broadcastPlanned{};
             ANEGraphValue *broadcastConstant = nil;
-            BOOL broadcast = broadcastPlan(operation, synthesizedConstants,
+            // An H17 two-source PE op is one whole-tensor task (lowerOperation).
+            const BOOL peBinary = gConvGeneration == 17 &&
+                peBinaryPlan(operation, nullptr, nullptr);
+            BOOL broadcast = !peBinary && broadcastPlan(operation, synthesizedConstants,
                                            !chainSchedule, &broadcastPlanned, &broadcastConstant);
-            BOOL parity = !broadcast &&
+            BOOL parity = !peBinary && !broadcast &&
                 parityPlan(operation, synthesizedConstants, !chainSchedule, &operationPlan);
             H13ConvPlan convolutionPlan{};
-            BOOL normalization = !parity && !broadcast &&
+            BOOL normalization = !peBinary && !parity && !broadcast &&
                 normParityPlan(operation, &normalizationPlan);
             BOOL convolution = !parity && !broadcast && !normalization &&
                 convParityPlan(operation, &convolutionPlan);
@@ -4693,6 +4737,14 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (convolutionPlan.bias)
                     recordTensor(tensors, convolutionPlan.bias,
                                  convolutionPlan.bias.type.shape, @"constant");
+            } else if (peBinary) {
+                NSUInteger elements = 0;
+                if (!tensorElementCount(operation.results[0], &elements))
+                    return reject(diagnostics,
+                        @"H17 PE operation result must have a positive static shape",
+                        operation);
+                inputSliceElements = inputPhysicalElements = elements;
+                outputSliceElements = outputPhysicalElements = elements;
             } else if ([binaryNames containsObject:operation.operationName]) {
                 NSUInteger elements = 0;
                 if (tensorElementCount(operation.results[0], &elements)) {
@@ -4774,7 +4826,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     }
                 } else if (batched) {
                     inputOffset = outputOffset = 0;
-                } else if (parity || broadcast || normalization || convolution) {
+                } else if (parity || broadcast || normalization || convolution || peBinary) {
                     outputOffset =
                         [[outputBaseOffsets objectForKey:operation] unsignedIntegerValue];
                 } else if (!tiled && !booleanLowered && !linearParity &&
@@ -4928,7 +4980,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         : (convolution ? (program.formulaBuilt
                                               ? (gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv")
                                               : @"apple-parity-conv")
-                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified")))),
+                        : (peBinary ? @"h17-formula-pe"
+                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified"))))),
                     @"operation": manifestOperation,
                     @"inputs": inputRecords, @"constantInputs": constantInputs,
                     @"outputs": @[outputRecord],
