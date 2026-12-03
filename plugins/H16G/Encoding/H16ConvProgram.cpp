@@ -1789,6 +1789,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         kernelBase+=length;
         out.tasks.push_back(std::move(t));
     }
+    // The loader maps the kernel section only up to 256 MiB.
+    if (kernelBase>0x10000000u)
+        throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
     out.kernelBytes=kernelBase;
     return out;
 }
@@ -3011,10 +3014,10 @@ std::string classifierRefusal(Generation gen, ConvShape s) {
         s.input.height!=1 || s.input.width!=1 || s.output.height!=1 || s.output.width!=1)
         return "a sliced classifier is a dense 1x1 conv on a 1x1 surface";
     // The slicing, waits and L2 placement are traced for these sizes only
-    // (vane 5d9e6f9 examples for a 7x7 pooled head).
-    if ((s.input.channels!=1024 && s.input.channels!=1280) ||
-        (s.output.channels!=1000 && s.output.channels!=1024))
-        return "a sliced classifier covers Cin 1024 or 1280 and Cout 1000 or 1024";
+    // (vane 5d9e6f9 examples for a 7x7 pooled head). Cin 1280 is traced too,
+    // but no measured prefix produces 1280 channels yet.
+    if (s.input.channels!=1024 || (s.output.channels!=1000 && s.output.channels!=1024))
+        return "a sliced classifier covers Cin 1024 and Cout 1000 or 1024";
     if (classifierSlices(s.input.channels,s.output.channels,s.bias).empty())
         return "no classifier slice fits a 64 KiB kernel slot";
     return {};

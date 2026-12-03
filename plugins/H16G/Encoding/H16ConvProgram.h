@@ -394,7 +394,7 @@ std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape
 /// Standalone program: input 5, output 4.
 h13::Program encodePool(Generation generation, PoolOp op, const PoolShape &shape);
 /// Empty when encodeClassifier covers the conv: H17, dense 1x1 on a 1x1
-/// surface, Cin 1024 or 1280, Cout 1000 or 1024.
+/// surface, Cin 1024, Cout 1000 or 1024.
 std::string classifierRefusal(Generation generation, ConvShape shape);
 /// Output-channel widths of the classifier's NE tasks, in order.
 std::vector<std::uint32_t> classifierSliceWidths(Generation generation, ConvShape shape);
