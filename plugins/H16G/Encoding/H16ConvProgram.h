@@ -362,4 +362,21 @@ Task peBinaryTask(Generation generation, PeBinaryOp op, h13::ElementwiseShape sh
 /// Standalone program: inputs 5 (source 1) and 6 (source 2), output 4.
 h13::Program encodePeBinary(Generation generation, PeBinaryOp op,
                             h13::ElementwiseShape shape);
+
+/// Single-source PE pooling on H17: a max or average window of at most 5x5
+/// (stride 1 or 2), a larger window that covers all of H and W without
+/// padding (a global pool), or Mean: reduce_mean over H and W (keep dims;
+/// the kernel, stride and pad fields are ignored).
+enum class PoolOp : std::uint8_t { Max, Average, Mean };
+struct PoolShape {
+    std::uint32_t channels = 0, height = 0, width = 0;
+    std::uint32_t kernelH = 1, kernelW = 1, strideH = 1, strideW = 1;
+    std::uint32_t padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
+    bool excludePad = true;  // Average: divide by the real pixels in the window
+};
+/// Empty when encodePool covers the pool; *outH/*outW get the result size.
+std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape,
+                        std::uint32_t *outH = nullptr, std::uint32_t *outW = nullptr);
+/// Standalone program: input 5, output 4.
+h13::Program encodePool(Generation generation, PoolOp op, const PoolShape &shape);
 }

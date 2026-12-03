@@ -1246,6 +1246,88 @@ static BOOL peBinaryPlan(ANEGraphOperation *operation, ane::h16::PeBinaryOp *op,
     return YES;
 }
 
+static BOOL int32Vector(ANEGraphValue *value, NSUInteger count, long long *values);
+static BOOL constantString(ANEGraphValue *value, NSString **text);
+
+/// H17 single-source PE pooling: max_pool and avg_pool (coremltools
+/// signatures, ceil_mode false) or reduce_mean over H and W with keep_dims,
+/// on a runtime fp16 [1, C, H, W] input. NO with *why nil: not a pool op.
+static BOOL poolPlan(ANEGraphOperation *operation, ane::h16::PoolOp *op,
+                     ane::h16::PoolShape *shape, NSString **why) {
+    if (why) *why = nil;
+    NSString *name = operation.operationName;
+    const BOOL maxPool = [name isEqualToString:@"max_pool"];
+    const BOOL avgPool = [name isEqualToString:@"avg_pool"];
+    const BOOL mean = [name isEqualToString:@"reduce_mean"];
+    if (!maxPool && !avgPool && !mean) return NO;
+    const auto refuse = [why](NSString *text) { if (why) *why = text; return NO; };
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ane::h13::ElementwiseShape in{}, out{};
+    if (operation.results.count != 1 || !x || constantValue(x) ||
+        !elementwiseShape(x, &in) || !elementwiseShape(operation.results[0], &out))
+        return refuse(@"H17 pooling needs a runtime fp16 [1, C, H, W] input and result");
+    ane::h16::PoolShape s{};
+    s.channels = in.channels; s.height = in.height; s.width = in.width;
+    ane::h16::PoolOp code = maxPool ? ane::h16::PoolOp::Max
+        : (avgPool ? ane::h16::PoolOp::Average : ane::h16::PoolOp::Mean);
+    if (mean) {
+        long long axes[2] = {0, 0};
+        if (operation.arguments.count != 3 ||
+            !int32Vector(operation.operands[@"axes"].value, 2, axes) ||
+            !boolean(operation.arguments[@"keep_dims"], YES))
+            return refuse(@"H17 reduce_mean covers axes [2, 3] (H and W) with keep_dims true");
+        for (long long &axis : axes) if (axis < 0) axis += 4;
+        if (std::min(axes[0], axes[1]) != 2 || std::max(axes[0], axes[1]) != 3)
+            return refuse(@"H17 reduce_mean covers axes [2, 3] (H and W) with keep_dims true");
+    } else {
+        long long kernel[2] = {0, 0}, strides[2] = {0, 0}, pad[4] = {0, 0, 0, 0};
+        NSString *padType = nil;
+        if (operation.arguments.count != (avgPool ? 7u : 6u) ||
+            !int32Vector(operation.operands[@"kernel_sizes"].value, 2, kernel) ||
+            !int32Vector(operation.operands[@"strides"].value, 2, strides) ||
+            !int32Vector(operation.operands[@"pad"].value, 4, pad) ||
+            !constantString(operation.operands[@"pad_type"].value, &padType) ||
+            !boolean(operation.arguments[@"ceil_mode"], NO))
+            return refuse(@"H17 pooling needs constant kernel_sizes, strides, pad and pad_type, and ceil_mode false");
+        if (avgPool) {
+            if (boolean(operation.arguments[@"exclude_padding_from_average"], YES)) s.excludePad = true;
+            else if (boolean(operation.arguments[@"exclude_padding_from_average"], NO)) s.excludePad = false;
+            else return refuse(@"H17 avg_pool needs a constant exclude_padding_from_average");
+        }
+        for (long long v : kernel) if (v < 1 || v > 0xffff) return refuse(@"H17 pool kernel must be 1..65535");
+        for (long long v : strides) if (v < 1 || v > 2) return refuse(@"H17 pool strides must be 1 or 2");
+        for (long long v : pad) if (v < 0 || v > 0xffff) return refuse(@"H17 pool pads must be 0..65535");
+        s.kernelH = std::uint32_t(kernel[0]); s.kernelW = std::uint32_t(kernel[1]);
+        s.strideH = std::uint32_t(strides[0]); s.strideW = std::uint32_t(strides[1]);
+        const auto same = [](std::uint32_t input, std::uint32_t k, std::uint32_t stride,
+                             bool lower, std::uint32_t *before, std::uint32_t *after) {
+            const long long o = (input + stride - 1) / stride;
+            const long long total = std::max(0LL, (o - 1) * stride + k - (long long)input);
+            *before = std::uint32_t(lower ? total - total / 2 : total / 2);
+            *after = std::uint32_t(total) - *before;
+        };
+        if ([padType isEqualToString:@"same"] || [padType isEqualToString:@"same_lower"]) {
+            const bool lower = [padType isEqualToString:@"same_lower"];
+            same(s.height, s.kernelH, s.strideH, lower, &s.padTop, &s.padBottom);
+            same(s.width, s.kernelW, s.strideW, lower, &s.padLeft, &s.padRight);
+        } else if ([padType isEqualToString:@"custom"]) {
+            s.padTop = std::uint32_t(pad[0]); s.padBottom = std::uint32_t(pad[1]);
+            s.padLeft = std::uint32_t(pad[2]); s.padRight = std::uint32_t(pad[3]);
+        } else if (![padType isEqualToString:@"valid"])
+            return refuse(@"H17 pool pad_type must be valid, same, same_lower or custom");
+    }
+    std::uint32_t outH = 0, outW = 0;
+    const std::string refusal = ane::h16::poolRefusal(ane::h16::Generation::H17, code, s, &outH, &outW);
+    if (!refusal.empty())
+        return refuse([NSString stringWithFormat:@"H17 pooling: %s", refusal.c_str()]);
+    if (out.channels != s.channels || out.height != outH || out.width != outW)
+        return refuse([NSString stringWithFormat:
+            @"H17 pooling result must be [1, %u, %u, %u]", s.channels, outH, outW]);
+    if (op) *op = code;
+    if (shape) *shape = s;
+    return YES;
+}
+
 static double decodedFP16(uint16_t bits) {
     const uint16_t exponent = (bits >> 10) & 0x1fu;
     const uint16_t fraction = bits & 0x03ffu;
@@ -2456,6 +2538,16 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         *manifestOperationOut = name;
         return YES;
     }
+    ane::h16::PoolOp poolOperation{};
+    ane::h16::PoolShape poolShape{};
+    if (gConvGeneration == 17 && poolPlan(operation, &poolOperation, &poolShape, nullptr)) {
+        program = ane::h16::encodePool(convGeneration(), poolOperation, poolShape);
+        *inputsOut = @[x];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
 
     H13BroadcastPlan broadcast{};
     ANEGraphValue *broadcastConstant = nil;
@@ -3571,6 +3663,14 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                        peBinaryPlan(candidate, nullptr, nullptr)) {
                 // A standalone two-source PE op (add, sub, mul, maximum,
                 // minimum), or the residual tail of a linked chain.
+            } else if (gConvGeneration == 17 && sourceOperations.count == 1 &&
+                       ([candidate.operationName isEqualToString:@"max_pool"] ||
+                        [candidate.operationName isEqualToString:@"avg_pool"] ||
+                        [candidate.operationName isEqualToString:@"reduce_mean"])) {
+                // A standalone PE pool (window <= 5x5, global, or mean over H, W).
+                NSString *poolWhy = nil;
+                if (!poolPlan(candidate, nullptr, nullptr, &poolWhy))
+                    return reject(diagnostics, poolWhy, candidate, convDiagnostic());
             } else if (![fused containsObject:candidate]) {
                 return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights, and a standalone same-shape add/sub/mul/maximum/minimum)", candidate, convDiagnostic());
             }
@@ -4656,12 +4756,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             // An H17 two-source PE op is one whole-tensor task (lowerOperation).
             const BOOL peBinary = gConvGeneration == 17 &&
                 peBinaryPlan(operation, nullptr, nullptr);
-            BOOL broadcast = !peBinary && broadcastPlan(operation, synthesizedConstants,
+            // An H17 pool is one whole-tensor PE task as well.
+            const BOOL pePool = gConvGeneration == 17 &&
+                poolPlan(operation, nullptr, nullptr, nullptr);
+            BOOL broadcast = !peBinary && !pePool && broadcastPlan(operation, synthesizedConstants,
                                            !chainSchedule, &broadcastPlanned, &broadcastConstant);
-            BOOL parity = !peBinary && !broadcast &&
+            BOOL parity = !peBinary && !pePool && !broadcast &&
                 parityPlan(operation, synthesizedConstants, !chainSchedule, &operationPlan);
             H13ConvPlan convolutionPlan{};
-            BOOL normalization = !peBinary && !parity && !broadcast &&
+            BOOL normalization = !peBinary && !pePool && !parity && !broadcast &&
                 normParityPlan(operation, &normalizationPlan);
             BOOL convolution = !parity && !broadcast && !normalization &&
                 convParityPlan(operation, &convolutionPlan);
@@ -5009,7 +5112,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                                               ? (gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv")
                                               : @"apple-parity-conv")
                         : (peBinary ? @"h17-formula-pe"
-                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified"))))),
+                        : (pePool ? @"h17-formula-pool"
+                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified")))))),
                     @"operation": manifestOperation,
                     @"inputs": inputRecords, @"constantInputs": constantInputs,
                     @"outputs": @[outputRecord],

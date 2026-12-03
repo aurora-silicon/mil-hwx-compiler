@@ -2542,6 +2542,228 @@ h13::Program encodePeBinary(Generation gen, PeBinaryOp op, h13::ElementwiseShape
     p.formulaBuilt=true;
     return p;
 }
+namespace {
+// PE pooling. The rules follow aurora-silicon/vane 5d9e6f9 Vane/Pool.lean
+// (MIT License, Copyright (c) 2026 Bartosz Nitka): window pooling
+// (poolAxisGeom, choosePePoolTiling, buildPePoolTaskMulti) and the H,W
+// reduction (choosePeReduceTiling, buildPeReduceTaskMulti), standalone
+// task 0 with the input and output as DMA surfaces and an empty L2.
+using U64=std::uint64_t;
+U64 alignUp(U64 n, U64 a) { return (n+a-1)/a*a; }
+U64 ceilDiv(U64 n, U64 d) { return (n+d-1)/d; }
+U64 sub0(U64 a, U64 b) { return a>b ? a-b : 0; }
+struct PoolAxis { U64 in=0,k=0,s=0,out=0,before=0,after=0,used=0,sEff=0; };
+std::string poolAxis(U64 in, U64 k, U64 s, U64 before, U64 after, bool height, PoolAxis &a) {
+    const std::string n=height ? "H" : "W";
+    if (!in || in>0xffff) return "pool "+n+" extent must be 1..65535";
+    if (!k) return "pool "+n+" kernel must be at least 1";
+    if (s!=1 && s!=2) return "pool "+n+" stride must be 1 or 2";
+    if (before>(height ? 63u : 31u)) return "pool "+n+" leading pad exceeds the hardware field";
+    if (before>=k || after>=k) return "pool "+n+" padding must be smaller than the kernel";
+    if (in+before+after<k) return "pool "+n+" window is larger than the padded input";
+    a={in,k,s,(in+before+after-k)/s+1,before,after,0,s};
+    if ((a.out-1)*s>=in+before) return "pool "+n+" last window covers no input pixel";
+    if (a.out>0xffff) return "pool "+n+" output extent exceeds 65535";
+    a.used=std::min(in,sub0((a.out-1)*s+k,before));
+    if (a.out==1 && k==in && in>1 && in+before+after<=s) a.sEff=1;
+    return {};
+}
+// Input rows buffered for the largest output row tile of height th.
+U64 poolTileRows(const PoolAxis &h, U64 th) {
+    U64 rows=0;
+    for (U64 o0=0; o0<h.out; o0+=th) {
+        const U64 o1=std::min(h.out,o0+th);
+        const U64 lo=sub0(o0*h.sEff,h.before);
+        const U64 hi=std::min(h.used,sub0((o1-1)*h.sEff+std::max(h.k,h.sEff),h.before));
+        rows=std::max(rows,sub0(hi,lo));
+    }
+    return rows;
+}
+// L2 source pixels per channel row of one strip.
+U64 poolStripPx(const PoolAxis &w, U64 strip) {
+    const U64 r=alignUp(w.used,8);
+    if (w.out<=strip) return r;
+    const U64 tin=strip*w.sEff, left=w.before>0 ? 8 : 0;
+    const U64 l=std::max<U64>(24,std::min<U64>(32,sub0(r,2*tin)));
+    const U64 right=sub0(w.k,w.before)>w.sEff ? std::max(l,sub0(32,left)) : 0;
+    return std::min(r,tin+left+right);
+}
+struct PoolPlan { U64 k=0,tile=0,source=0,result=0; bool direct=true; };
+// Source at L2 offset 0, result right after it; both within 2 MiB.
+// tryTile(th) gives {source bytes, result bytes}; tiles go full height
+// first, then a binary search for the largest fit. Fewest strips win, then
+// direct, then the largest strip area, then the narrower strip.
+template <class Sizes>
+bool choosePoolPlan(U64 height, U64 alignedWidth, bool window, const Sizes &sizes, PoolPlan &best) {
+    bool found=false; U64 bestStrips=0,bestArea=0,bestStrip=0;
+    for (U64 k=9; k>=5; --k) {
+        const U64 strip=U64(1)<<k;
+        const auto fits=[&](U64 th) {
+            const auto [source,result]=sizes(k,th);
+            const U64 s=alignUp(source,64), r=alignUp(result,64);
+            return s+r<=0x200000;
+        };
+        U64 tile=0;
+        if (fits(height)) tile=height;
+        else for (U64 lo=1,hi=height-1; height>1 && lo<=hi;) {
+            const U64 mid=(lo+hi)/2;
+            if (fits(mid)) { tile=mid; lo=mid+1; } else { if (!mid) break; hi=mid-1; }
+        }
+        if (!tile) continue;
+        // H17 has poolMultiStripMinW 32, so every window strip is direct.
+        const bool direct=true;
+        const U64 strips=ceilDiv(alignedWidth,strip)*ceilDiv(height,tile), area=strip*tile;
+        bool better=!found;
+        if (found) {
+            if (strips!=bestStrips) better=strips<bestStrips;
+            else if (window && direct!=best.direct) better=direct;
+            else if (area!=bestArea) better=area>bestArea;
+            else better=strip<bestStrip;
+        }
+        if (better) {
+            const auto [source,result]=sizes(k,tile);
+            best={k,tile,alignUp(source,64),alignUp(result,64),direct};
+            bestStrips=strips; bestArea=area; bestStrip=strip; found=true;
+        }
+    }
+    return found;
+}
+struct PoolPlanFull {
+    bool reduce=false; PoolAxis h,w; PoolPlan plan; U64 row=0,rowBytes=0;
+};
+std::string poolPlanFor(Generation gen, PoolOp op, const PoolShape &s, PoolPlanFull &f) {
+    if (gen!=Generation::H17) return "PE pooling is encoded for H17 only";
+    if (!s.channels || s.channels>0xffff) return "pool channels must be 1..65535";
+    if (op==PoolOp::Mean) {
+        if (auto why=poolAxis(s.height,s.height,1,0,0,true,f.h); !why.empty()) return why;
+        if (auto why=poolAxis(s.width,s.width,1,0,0,false,f.w); !why.empty()) return why;
+        f.reduce=true;
+    } else {
+        if (auto why=poolAxis(s.height,s.kernelH,s.strideH,s.padTop,s.padBottom,true,f.h); !why.empty()) return why;
+        if (auto why=poolAxis(s.width,s.kernelW,s.strideW,s.padLeft,s.padRight,false,f.w); !why.empty()) return why;
+        const bool small=s.kernelH<=5 && s.kernelW<=5;
+        const bool global=s.kernelH==s.height && s.kernelW==s.width && f.h.out==1 && f.w.out==1 &&
+            !s.padTop && !s.padBottom && !s.padLeft && !s.padRight;
+        if (!small && !global)
+            return "PE pooling covers windows up to 5x5 and unpadded global pools";
+        f.reduce=!small;
+    }
+    const U64 c=s.channels;
+    // Every surface fits 256 MiB, both together 512 MiB.
+    const U64 in=alignUp(c*s.height*alignUp(2*U64(s.width),64),0x4000);
+    const U64 out=f.reduce ? alignUp(c*64,0x4000)
+                           : alignUp(c*f.h.out*alignUp(2*f.w.out,64),0x4000);
+    if (in>(U64(256)<<20) || out>(U64(256)<<20) || in+out>(U64(512)<<20))
+        return "pool surfaces exceed the 256 MiB surface or 512 MiB program limit";
+    bool ok;
+    if (f.reduce) {
+        const U64 wAligned=alignUp(s.width,8);
+        ok=choosePoolPlan(s.height,wAligned,false,[&](U64 k, U64 th) {
+            const U64 row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<k,32));
+            return std::pair<U64,U64>{th*c*row,2048};
+        },f.plan);
+        if (ok) f.row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<f.plan.k,32));
+    } else {
+        const U64 owAligned=alignUp(f.w.out,8);
+        ok=choosePoolPlan(f.h.out,owAligned,true,[&](U64 k, U64 th) {
+            const U64 strip=U64(1)<<k, row=2*poolStripPx(f.w,strip);
+            const U64 drow=2*std::min<U64>(owAligned,std::max<U64>(strip,32));
+            const U64 ring=std::max<U64>(2048,std::min(c*drow*th,4*drow*th));
+            return std::pair<U64,U64>{poolTileRows(f.h,th)*c*row,ring};
+        },f.plan);
+        if (ok) f.row=2*poolStripPx(f.w,U64(1)<<f.plan.k);
+    }
+    if (!ok) return "no PE pool tiling fits the 2 MiB L2";
+    f.rowBytes=c*f.row;
+    return {};
+}
+U32 floatBits(float v) { U32 b; std::memcpy(&b,&v,4); return b; }
+}
+std::string poolRefusal(Generation gen, PoolOp op, const PoolShape &s, U32 *outH, U32 *outW) {
+    PoolPlanFull f;
+    auto why=poolPlanFor(gen,op,s,f);
+    if (why.empty()) {
+        if (outH) *outH=f.reduce ? 1 : U32(f.h.out);
+        if (outW) *outW=f.reduce ? 1 : U32(f.w.out);
+    }
+    return why;
+}
+h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
+    PoolPlanFull f;
+    if (auto why=poolPlanFor(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
+    const U32 c=s.channels, k=U32(f.plan.k), tile=U32(f.plan.tile);
+    const U32 m=std::min<U32>(9-k,ceilLog2(tile));
+    const U32 row=U32(f.row), u=U32(f.rowBytes);
+    const U32 dmaRow=U32(alignUp(2*U64(s.width),64));
+    Task t;
+    t.header={0,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    auto &r=t.registers;
+    const bool max=op==PoolOp::Max;
+    r[0x0024]=1; r[0x0034]=tile; r[0x0044]=m<<4 | k; r[0x004c]=0;
+    r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a;
+    if (max) r[0x4100]=4;
+    r[0x4110]=0; r[0x4114]=row; r[0x4118]=u; r[0x411c]=u; r[0x4120]=u;
+    r[0x414c]=U32(f.plan.source);
+    r[0x4d08]=0xce; r[0x4d68]=0x1002031; r[0x5138]=0x1302031;
+    r[0x5500]=0x80;
+    r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=0xe0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    U32 outH=1,outW=1;
+    if (f.reduce) {
+        r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=c; r[0x0010]=1;
+        r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=c; r[0x0020]=1;
+        r[0x003c]=0x50;
+        r[0x4500]=max ? 2 : 0;
+        if (!max) r[0x4514]=floatBits(float(1.0/double(U64(s.height)*s.width)));
+        if (s.height>1) r[0x4d18]=dmaRow;
+        if (c>1) { r[0x4d1c]=s.height*dmaRow; r[0x5114]=64; }
+    } else {
+        outH=U32(f.h.out); outW=U32(f.w.out);
+        r[0x0004]=U32(f.w.used); r[0x0008]=U32(f.h.used); r[0x000c]=c;
+        r[0x0014]=outW; r[0x0018]=outH; r[0x001c]=c;
+        r[0x0028]=s.kernelW | s.kernelH<<6 | U32(f.w.sEff)<<13 | U32(f.h.sEff)<<15 |
+            U32(f.w.before)<<17 | U32(f.h.before)<<22 | 0x50000000u;
+        r[0x003c]=0x10;
+        r[0x4500]=max ? 2 : (s.excludePad ? 0 : 1);
+        r[0x4d18]=dmaRow; r[0x4d1c]=s.height*dmaRow;
+        const U32 outRow=U32(alignUp(2*U64(outW),64));
+        r[0x5110]=outRow; r[0x5114]=outH*outRow;
+    }
+    // Plain writes in address order, grouped like vane's packPlainWrites:
+    // a run of up to 64 words, or a 17-word scatter when it takes more.
+    t.bytes.clear();
+    for (U32 h : t.header) word(t.bytes,h);
+    std::vector<U32> plain;
+    for (const auto &[a,v] : r) plain.push_back(a);
+    for (std::size_t i=0; i<plain.size();) {
+        const U32 base=plain[i]/4;
+        std::size_t run=1, scatter=1;
+        while (i+run<plain.size() && run<64 && plain[i+run]/4==base+run) ++run;
+        while (i+scatter<plain.size() && plain[i+scatter]/4<=base+16) ++scatter;
+        const std::size_t n=scatter>run ? scatter : run;
+        record(t,std::vector<U32>(plain.begin()+i,plain.begin()+i+n));
+        i+=n;
+    }
+    // Input base (slot 6), its dependency, output base (slot 7), its dependency.
+    r[0x4d10]=0; r[0x4d14]=0; r[0x4d00]=0x21; r[0x5108]=0; r[0x510c]=0; r[0x5100]=0x1000021;
+    record(t,{0x4d10,0x4d14},taskBar(6)); record(t,{0x4d00},taskBar(4));
+    record(t,{0x5108,0x510c},taskBar(7)); record(t,{0x5100},taskBar(4));
+    if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16;
+    store(t.bytes,0,t.header[0]);
+    h13::Program p;
+    p.task=streamPrologue(gen);
+    p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    const auto tensor=[](U32 ch, U32 h, U32 w, U32 index) {
+        const std::uint64_t rowBytes=align64(2*w),plane=rowBytes*h;
+        const auto bytes=(plane*ch+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,ch,h,w,plane,rowBytes},bytes};
+    };
+    p.inputs={tensor(c,s.height,s.width,5)}; p.output=tensor(c,outH,outW,4);
+    p.formulaBuilt=true;
+    return p;
+}
 void fuseRelu(h13::Program &p) {
     // Repack through the descriptor's register record; do not scan arbitrary
     // payload words for a MAC literal.

@@ -948,6 +948,13 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
             return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                 target:targetName format:format outputDirectory:directory
                 schedule:schedule diagnostics:diagnostics error:error];
+        // Pooling has no decoded H17 template: the formula PE pool task.
+        if (only && [@[@"max_pool", @"avg_pool", @"reduce_mean"]
+                        containsObject:only.operationName] &&
+            function.returnValues[0] == only.results[0])
+            return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
+                target:targetName format:format outputDirectory:directory
+                schedule:schedule diagnostics:diagnostics error:error];
     }
     if (target.generation == ane::h14::Generation::H17 &&
         ![schedule isEqualToString:@"per-op"])
