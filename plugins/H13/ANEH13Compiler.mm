@@ -2542,6 +2542,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     ane::h16::PoolShape poolShape{};
     if (gConvGeneration == 17 && poolPlan(operation, &poolOperation, &poolShape, nullptr)) {
         program = ane::h16::encodePool(convGeneration(), poolOperation, poolShape);
+        ane::h16::Layer layer{};
+        layer.pool.enabled = true;
+        layer.pool.op = poolOperation;
+        layer.pool.shape = poolShape;
+        gConvLayers.push_back(layer);
         *inputsOut = @[x];
         *constantInputOut = nil;
         *constantDataOut = nil;
@@ -3663,11 +3668,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                        peBinaryPlan(candidate, nullptr, nullptr)) {
                 // A standalone two-source PE op (add, sub, mul, maximum,
                 // minimum), or the residual tail of a linked chain.
-            } else if (gConvGeneration == 17 && sourceOperations.count == 1 &&
+            } else if (gConvGeneration == 17 &&
+                       (sourceOperations.count == 1 ||
+                        ([schedule isEqualToString:@"linked"] &&
+                         candidate == sourceOperations.lastObject)) &&
                        ([candidate.operationName isEqualToString:@"max_pool"] ||
                         [candidate.operationName isEqualToString:@"avg_pool"] ||
                         [candidate.operationName isEqualToString:@"reduce_mean"])) {
-                // A standalone PE pool (window <= 5x5, global, or mean over H, W).
+                // A PE pool (window <= 5x5, global, or mean over H, W), standalone
+                // or the pooled head of a linked chain.
                 NSString *poolWhy = nil;
                 if (!poolPlan(candidate, nullptr, nullptr, &poolWhy))
                     return reject(diagnostics, poolWhy, candidate, convDiagnostic());
@@ -3714,7 +3723,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
 
     BOOL chainSchedule = [schedule isEqualToString:@"chain"];
-    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO;
+    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO, linkedPoolTail = NO;
     if (linkedSchedule) {
         if (function.inputs.count != 1 || function.returnValues.count != 1)
             return reject(diagnostics,
@@ -3742,6 +3751,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 current = candidate.results[0];
                 continue;
             }
+            // H17: or in a PE pool of the chain result (a pooled head).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                candidate == sourceOperations.lastObject && convolutions &&
+                candidate.operands[@"x"].value == current &&
+                poolPlan(candidate, nullptr, nullptr, nullptr)) {
+                linkedPoolTail = YES;
+                current = candidate.results[0];
+                continue;
+            }
             BOOL conv = [kind isEqualToString:@"conv"];
             if ((!conv && ![kind isEqualToString:@"relu"] &&
                     ![kind isEqualToString:@"clip"]) ||
@@ -3757,7 +3775,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     candidate, @"h13.linked-outside-envelope");
             current = candidate.results[0];
         }
-        if (convolutions < (linkedRing || linkedPeTail ? 1u : 2u) ||
+        if (convolutions < (linkedRing || linkedPeTail || linkedPoolTail ? 1u : 2u) ||
             current != function.returnValues[0])
             return reject(diagnostics,
                 linkedRing
@@ -5150,7 +5168,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (![record[@"encoder"] isEqualToString:
                         gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv"] &&
                     !(linkedPeTail && record == programRecords.lastObject &&
-                      [record[@"encoder"] isEqualToString:@"h17-formula-pe"]))
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pe"]) &&
+                    !(linkedPoolTail && record == programRecords.lastObject &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pool"]))
                     throw std::invalid_argument(
                         "h13.linked-outside-envelope: every linked layer must be a formula-built convolution");
             if (linkedPeTail) {
@@ -5159,6 +5179,12 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 gConvLayers.back().pe.skipFirst = linkedPeSkipFirst;
                 const char *sync = getenv("MILHWXC_H17_PE_TAIL_SYNC");
                 gConvLayers.back().pe.continuationSync = sync && !strcmp(sync, "continuation");
+            }
+            if (linkedPoolTail) {
+                if (gConvLayers.empty() || !gConvLayers.back().pool.enabled)
+                    throw std::logic_error("h17.linked: the pool tail has no layer record");
+                const char *sync = getenv("MILHWXC_H17_PE_TAIL_SYNC");
+                gConvLayers.back().pool.continuationSync = sync && !strcmp(sync, "continuation");
             }
             std::vector<ane::h13::LinkedLayer> layout;
             if (gConvGeneration && gConvLayers.size() != chainPrograms.size())

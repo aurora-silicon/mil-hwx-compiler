@@ -15,6 +15,17 @@ enum class PeBinaryOp : std::uint32_t {
     Add = 0x00080000, Sub = 0x000c0000, Mul = 0x00080004,
     Max = 0x00080008, Min = 0x0008000c,
 };
+/// Single-source PE pooling on H17: a max or average window of at most 5x5
+/// (stride 1 or 2), a larger window that covers all of H and W without
+/// padding (a global pool), or Mean: reduce_mean over H and W (keep dims;
+/// the kernel, stride and pad fields are ignored).
+enum class PoolOp : std::uint8_t { Max, Average, Mean };
+struct PoolShape {
+    std::uint32_t channels = 0, height = 0, width = 0;
+    std::uint32_t kernelH = 1, kernelW = 1, strideH = 1, strideW = 1;
+    std::uint32_t padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
+    bool excludePad = true;  // Average: divide by the real pixels in the window
+};
 struct Layer {
     ConvShape shape;
     bool relu = false;
@@ -45,6 +56,14 @@ struct Layer {
         bool skipFirst = false;   // the program input is source 1 (op(skip, chain))
         bool continuationSync = false; // vane's later-task port configs, not the standalone ones
     } pe{};
+    // H17 linked chains only: the last layer is a PE pool of the chain
+    // result (a pooled head) instead of a conv.
+    struct PoolTail {
+        bool enabled = false;
+        PoolOp op = PoolOp::Average;
+        PoolShape shape{};
+        bool continuationSync = false; // vane's later-task port configs, not the standalone ones
+    } pool{};
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -363,17 +382,6 @@ Task peBinaryTask(Generation generation, PeBinaryOp op, h13::ElementwiseShape sh
 h13::Program encodePeBinary(Generation generation, PeBinaryOp op,
                             h13::ElementwiseShape shape);
 
-/// Single-source PE pooling on H17: a max or average window of at most 5x5
-/// (stride 1 or 2), a larger window that covers all of H and W without
-/// padding (a global pool), or Mean: reduce_mean over H and W (keep dims;
-/// the kernel, stride and pad fields are ignored).
-enum class PoolOp : std::uint8_t { Max, Average, Mean };
-struct PoolShape {
-    std::uint32_t channels = 0, height = 0, width = 0;
-    std::uint32_t kernelH = 1, kernelW = 1, strideH = 1, strideW = 1;
-    std::uint32_t padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
-    bool excludePad = true;  // Average: divide by the real pixels in the window
-};
 /// Empty when encodePool covers the pool; *outH/*outW get the result size.
 std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape,
                         std::uint32_t *outH = nullptr, std::uint32_t *outW = nullptr);

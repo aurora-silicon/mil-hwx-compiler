@@ -1653,7 +1653,10 @@ ResNet50Program encodeResNet50(
     result.scratchBytes=0x188000;
     return result;
 }
-namespace { Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset); }
+namespace {
+Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
+Task poolChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
+}
 Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                               DramEdgeForm form, U32 scratchRegionBytes) {
     if (gen!=Generation::H16G && gen!=Generation::H17)
@@ -1670,6 +1673,15 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             };
             if (!same(l.pe.shape,layers[0].shape.input) || !same(l.pe.shape,layers[i-1].shape.output))
                 throw std::invalid_argument("a PE tail must match the program input and the previous layer's result");
+        } else if (l.pool.enabled) {
+            if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly)
+                throw std::invalid_argument("a PE pool is only the last task of an H17 DependencyOnly chain");
+            const auto prev=layers[i-1].shape.output;
+            if (l.pool.shape.channels!=prev.channels || l.pool.shape.height!=prev.height ||
+                l.pool.shape.width!=prev.width)
+                throw std::invalid_argument("a PE pool tail must match the previous layer's result");
+            if (auto why=poolRefusal(gen,l.pool.op,l.pool.shape); !why.empty())
+                throw std::invalid_argument(why);
         } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
     }
     const bool h17=gen==Generation::H17;
@@ -1679,8 +1691,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
     for (unsigned i=0;i<count;++i) {
         const auto s=layers[i].shape;
         const bool first=i==0,last=i+1==count;
-        if (layers[i].pe.enabled) {
-            Task t=peChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes);
+        if (layers[i].pe.enabled || layers[i].pool.enabled) {
+            Task t=layers[i].pe.enabled ? peChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes)
+                                        : poolChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes);
             out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
             out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
             out.tasks.push_back(std::move(t));
@@ -2688,7 +2701,16 @@ std::string poolRefusal(Generation gen, PoolOp op, const PoolShape &s, U32 *outH
     }
     return why;
 }
-h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
+namespace {
+// One PE pool task. Standalone: task 0, input slot 6, output slot 7. As the
+// last task i of a linked DRAM chain (vane 5d9e6f9 Pool.lean/Graph.lean,
+// MIT License, Copyright (c) 2026 Bartosz Nitka): the source is the previous
+// result in scratch (slot 3) with depKind 2 and the task ID, a last-only
+// header, and 0x5908 carries the ID. The standalone port configs stay unless
+// continuationSync asks for vane's later-task form (src1 waits for the NE;
+// no source 2 config).
+Task poolTask(Generation gen, PoolOp op, const PoolShape &s, bool chained, unsigned i,
+              U32 scratchOffset, bool continuationSync) {
     PoolPlanFull f;
     if (auto why=poolPlanFor(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
     const U32 c=s.channels, k=U32(f.plan.k), tile=U32(f.plan.tile);
@@ -2696,17 +2718,19 @@ h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
     const U32 row=U32(f.row), u=U32(f.rowBytes);
     const U32 dmaRow=U32(alignUp(2*U64(s.width),64));
     Task t;
-    t.header={0,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    t.header=chained ? std::array<U32,9>{i,0,0x04000000,0,kDispatchLimitFinal,0,0,0,9}
+                     : std::array<U32,9>{0,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
     auto &r=t.registers;
     const bool max=op==PoolOp::Max;
     r[0x0024]=1; r[0x0034]=tile; r[0x0044]=m<<4 | k; r[0x004c]=0;
-    r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a;
+    if (chained && continuationSync) { r[0x4104]=0x162; r[0x4148]=0x14a; }
+    else { r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a; }
     if (max) r[0x4100]=4;
     r[0x4110]=0; r[0x4114]=row; r[0x4118]=u; r[0x411c]=u; r[0x4120]=u;
     r[0x414c]=U32(f.plan.source);
     r[0x4d08]=0xce; r[0x4d68]=0x1002031; r[0x5138]=0x1302031;
     r[0x5500]=0x80;
-    r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=0xe0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=(chained ? i<<16 : 0) | 0xe0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
     U32 outH=1,outW=1;
     if (f.reduce) {
         r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=c; r[0x0010]=1;
@@ -2743,13 +2767,30 @@ h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
         record(t,std::vector<U32>(plain.begin()+i,plain.begin()+i+n));
         i+=n;
     }
-    // Input base (slot 6), its dependency, output base (slot 7), its dependency.
-    r[0x4d10]=0; r[0x4d14]=0; r[0x4d00]=0x21; r[0x5108]=0; r[0x510c]=0; r[0x5100]=0x1000021;
-    record(t,{0x4d10,0x4d14},taskBar(6)); record(t,{0x4d00},taskBar(4));
-    record(t,{0x5108,0x510c},taskBar(7)); record(t,{0x5100},taskBar(4));
+    // Input base (slot 6, or scratch slot 3 in a chain), its dependency,
+    // output base (slot 7), its dependency.
+    const U32 id=chained ? i<<16 : 0;
+    r[0x4d10]=chained ? scratchOffset : 0; r[0x4d14]=0;
+    r[0x4d00]=(chained ? 0x20000000u : 0u) | id | 0x21;
+    r[0x5108]=0; r[0x510c]=0; r[0x5100]=0x1000021 | id;
+    t.sourceSlotFlags=chained ? taskBar(3) : taskBar(6);
+    t.resultSlotFlags=taskBar(7);
+    record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
+    record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
     if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
-    t.header[0]=U32(t.bytes.size()/4)<<16;
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (chained ? i : 0);
     store(t.bytes,0,t.header[0]);
+    return t;
+}
+Task poolChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) {
+    return poolTask(gen,l.pool.op,l.pool.shape,true,i,scratchOffset,l.pool.continuationSync);
+}
+}
+h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
+    Task t=poolTask(gen,op,s,false,0,0,false);
+    U32 outH=1,outW=1;
+    poolRefusal(gen,op,s,&outH,&outW);
+    const U32 c=s.channels;
     h13::Program p;
     p.task=streamPrologue(gen);
     p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
