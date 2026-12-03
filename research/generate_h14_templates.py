@@ -3,8 +3,7 @@
 
 Writes `plugins/<T>/<T>ElementwiseTemplates.inc` from
 `research/oracles/<t>/*.json` for every target in `ELEMENTWISE_TARGETS`, and
-`plugins/H14/H14MatvecTemplates.inc`, `plugins/H17/H17MatvecTemplates.inc` and
-`plugins/H14/H14ExpChainTemplates.inc`. Only decoded task words,
+`plugins/H14/H14MatvecTemplates.inc` and `plugins/H14/H14ExpChainTemplates.inc`. Only decoded task words,
 program-descriptor metadata, and constant-section contents are emitted; no HWX
 container bytes are read or stored.
 
@@ -29,7 +28,6 @@ from h13_td import decode_task  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MATVEC_OUTPUT = ROOT / "plugins/H14/H14MatvecTemplates.inc"
-H17_MATVEC_OUTPUT = ROOT / "plugins/H17/H17MatvecTemplates.inc"
 EXP_CHAIN_OUTPUT = ROOT / "plugins/H14/H14ExpChainTemplates.inc"
 # Generations with an elementwise parity target, and the program-descriptor
 # offset of the per-program word no formula resolves: 0x880 in H14's
@@ -291,11 +289,11 @@ def generate(target: str) -> str:
     return "\n".join(lines)
 
 
-def selected_matvec_oracles(target: str = "h14") -> list[dict[str, Any]]:
-    """The `target` `transpose_y=true` matmul geometries Apple decoded, ordered
-    by rows, reduction, then columns."""
+def selected_matvec_oracles() -> list[dict[str, Any]]:
+    """The H14 `transpose_y=true` matmul geometries Apple decoded, ordered by
+    rows, reduction, then columns."""
     selected = []
-    for path in sorted((ROOT / "research/oracles" / target).glob("matmul_m*_ty1.json")):
+    for path in sorted((ROOT / "research/oracles/h14").glob("matmul_m*_ty1.json")):
         oracle = json.loads(path.read_text())
         if oracle.get("error") is None and oracle["family"] == "matmul":
             selected.append(oracle)
@@ -305,15 +303,9 @@ def selected_matvec_oracles(target: str = "h14") -> list[dict[str, Any]]:
     return selected
 
 
-def generate_matvec(target: str = "h14") -> str:
-    """H14 keeps the packed weight in its constant section. H17 moves it to
-    the __KERN_0 kernel table and leaves a zero constant section; its kernel
-    bytes must hash equal to the H14 constant section of the same case, so
-    H14's proven packer serves both."""
-    oracles = selected_matvec_oracles(target)
-    name = target.upper()
-    unresolved = (ELEMENTWISE_TARGETS[target] - TRAILER_OFFSET) // 4
-    lines = [f"// Generated from decoded {name} matmul oracle task words by",
+def generate_matvec() -> str:
+    oracles = selected_matvec_oracles()
+    lines = ["// Generated from decoded H14 matmul oracle task words by",
              "// research/generate_h14_templates.py. No HWX container bytes.",
              ""]
     entries = []
@@ -332,24 +324,11 @@ def generate_matvec(target: str = "h14") -> str:
             raise ValueError(
                 f"{oracle['case']}: constants sit at {constant_offset}, not "
                 f"the {aligned} the aligned text stream implies")
-        weight_section = oracle["constant_section"]
-        constant_bytes = ""
-        if target != "h14":
-            if weight_section["nonzero_bytes"]:
-                raise ValueError(f"{oracle['case']}: constant section is not zero")
-            constant_bytes = f", {weight_section['size']}"
-            weight_section = oracle["kernel_section"]
-            h14 = json.loads((ROOT / "research/oracles/h14" /
-                              f"{oracle['case']}.json").read_text())
-            if weight_section["sha256"] != h14["constant_section"]["sha256"]:
-                raise ValueError(
-                    f"{oracle['case']}: kernel section differs from the H14 "
-                    "constant section the H14 packer reproduces")
-        if weight_section["size"] != reduction * columns * 2:
+        if oracle["constant_section"]["size"] != reduction * columns * 2:
             raise ValueError(
-                f"{oracle['case']}: weight section is not K*N halfwords")
+                f"{oracle['case']}: constant section is not K*N halfwords")
         lines.append(f"// {oracle['case']}")
-        lines.append(f"static constexpr std::uint32_t k{name}MatvecText{index}[] = {{")
+        lines.append(f"static constexpr std::uint32_t kH14MatvecText{index}[] = {{")
         lines.append(word_rows(stream))
         lines.append("};")
         lines.append("")
@@ -359,12 +338,10 @@ def generate_matvec(target: str = "h14") -> str:
                 f"{oracle['case']}: descriptor word 0x858 is {trailer[18]}, "
                 "which the matvec encoder does not carry")
         entries.append(
-            f"    {{{rows}, {reduction}, {columns}, k{name}MatvecText{index}, "
-            f"std::size(k{name}MatvecText{index}), {descriptor['task_count']}, "
-            f"0x{int(trailer[20], 16):08x}, "
-            f"0x{int(trailer[unresolved], 16):08x}{constant_bytes}}},")
-    table = "kMatvecTasks" if target == "h14" else f"k{name}MatvecTasks"
-    lines.append(f"static constexpr OracleMatvecTemplate {table}[] = {{")
+            f"    {{{rows}, {reduction}, {columns}, kH14MatvecText{index}, "
+            f"std::size(kH14MatvecText{index}), {descriptor['task_count']}, "
+            f"0x{int(trailer[20], 16):08x}, 0x{int(trailer[28], 16):08x}}},")
+    lines.append("static constexpr OracleMatvecTemplate kMatvecTasks[] = {")
     lines.extend(entries)
     lines.append("};")
     lines.append("")
@@ -430,7 +407,6 @@ def main() -> None:
                        "ElementwiseTemplates.inc", generate(target))
                for target in ELEMENTWISE_TARGETS]
     outputs.append((MATVEC_OUTPUT, generate_matvec()))
-    outputs.append((H17_MATVEC_OUTPUT, generate_matvec("h17")))
     outputs.append((EXP_CHAIN_OUTPUT, generate_exp_chain()))
     for path, generated in outputs:
         if arguments.check:

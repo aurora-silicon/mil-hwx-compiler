@@ -25,8 +25,9 @@ static BOOL reject(ANEDiagnosticEngine *diagnostics, NSString *message,
 
 /// One decoded-oracle parity target. H14 covers every family this compiler
 /// encodes. H17 and H18 have templates for the elementwise, unary and
-/// scalar-constant families, H17 also for constant-weight matmul with
-/// transpose_y = true, and both emit HWX only: no runtime reads their ANEC.
+/// scalar-constant families; H17 also builds constant-weight matmul with
+/// transpose_y = true from rules of the shape. Both emit HWX only: no runtime
+/// reads their ANEC.
 struct ParityTarget {
     ane::h14::Generation generation;
     HWXObjectArchitecture architecture;
@@ -776,7 +777,8 @@ static BOOL matvecGeometry(ANEGraphValue *x, ANEGraphValue *result,
 
 /// Matches the matmul and linear operations whose two-task H14 streams are
 /// decoded word-for-word from Apple oracles, and resolves their weight to the
-/// [columns, reduction] row-major fp16 form the encoder packs. H17 covers only
+/// [columns, reduction] row-major fp16 form the encoder packs. The H17 encoder
+/// builds the same two-task form from rules of the shape and covers only
 /// matmul with transpose_y = true: Apple's compiler rejected every H17
 /// transpose_y = false and linear case when the oracles were minted.
 static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
@@ -788,7 +790,7 @@ static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
     if (target.generation != ane::h14::Generation::H14 &&
         (linear || !boolean(operation.arguments[@"transpose_y"], YES)))
         return reject(diagnostics, [NSString stringWithFormat:
-            @"%@ has decoded matmul templates only for matmul with an explicit transpose_y = true; this '%@' is outside them",
+            @"%@ encodes matmul only with an explicit transpose_y = true; this '%@' is outside its envelope",
             target.name, operation.operationName], operation,
             code(target, @"outside-parity-envelope"));
     ANEGraphValue *x = operation.operands[@"x"].value;
@@ -1119,7 +1121,7 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         if (!h14 && ((matvec && !h17) || [name isEqualToString:@"conv"] ||
                      normEncoding(name, &normOperation)))
             return reject(diagnostics, [NSString stringWithFormat:
-                @"%@ has decoded templates only for elementwise, unary, %@scalar-constant operations, not '%@'",
+                @"%@ encodes only elementwise, unary, %@scalar-constant operations, not '%@'",
                 target.name, h17 ? @"constant-weight matmul, and " : @"and ",
                 name], operation,
                 code(target, @"outside-parity-envelope"));
@@ -1199,9 +1201,9 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                 if (inputCount == 2)
                     [names addObject:operation.operands[@"y"].value.name];
                 [names addObject:operation.results[0].name];
-                // The matvec template's task selectors are fixed to the
-                // oracle's order (output surface first, then the input), so
-                // the MIL names must not move them.
+                // The H17 matmul encoder fixes its BAR slots in Apple's
+                // order (output surface first, then the input), so the MIL
+                // names must not move them.
                 if (matvec)
                     names = [@[@"x", @"product"] mutableCopy];
                 payload = encodeHWX(program, target.architecture, names, error);

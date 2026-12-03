@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -64,9 +65,6 @@ struct OracleMatvecTemplate {
     std::uint32_t taskCount;
     std::uint32_t programRecordCount;
     std::uint32_t unresolvedDescriptorWord;
-    /// H17 only: the size of the zero constant section; the packed weight
-    /// sits in the __KERN_0 kernel table instead.
-    std::size_t constantBytes = 0;
 };
 
 /// Which LUT layout a decoded normalization program's constant section holds.
@@ -119,7 +117,6 @@ struct OracleConvTemplate {
 #include "H17ElementwiseTemplates.inc"
 #include "H18ElementwiseTemplates.inc"
 #include "H14MatvecTemplates.inc"
-#include "H17MatvecTemplates.inc"
 #include "H14ExpChainTemplates.inc"
 #include "H14NormTemplates.inc"
 #include "H14ConvTemplates.inc"
@@ -177,24 +174,12 @@ const OracleExpChainTemplate *expChainTemplate(std::uint32_t channels) {
     return nullptr;
 }
 
-template <std::size_t N>
-const OracleMatvecTemplate *findMatvec(const OracleMatvecTemplate (&table)[N],
-                                       MatvecShape shape) {
-    for (const auto &candidate : table)
+const OracleMatvecTemplate *matvecTemplate(MatvecShape shape) {
+    for (const auto &candidate : kMatvecTasks)
         if (candidate.rows == shape.rows &&
             candidate.reduction == shape.reduction &&
             candidate.columns == shape.columns) return &candidate;
     return nullptr;
-}
-
-const OracleMatvecTemplate *matvecTemplate(MatvecShape shape,
-                                           Generation generation) {
-    switch (generation) {
-        case Generation::H14: return findMatvec(kMatvecTasks, shape);
-        case Generation::H17: return findMatvec(kH17MatvecTasks, shape);
-        case Generation::H18: return nullptr;
-    }
-    throw std::logic_error("unknown parity generation");
 }
 
 const OracleNormTemplate *normTemplate(NormOperation operation,
@@ -317,6 +302,282 @@ Program oracleProgram(const OracleTaskTemplate &source, std::size_t inputCount) 
     program.output = elementwiseTensor(4, source.shape);
     return program;
 }
+
+/// H17 constant-weight matmul with transpose_y = true, built from the shape
+/// alone. Task 0 stages x [M, K] from DRAM into L2 as K rows of M halfwords;
+/// task 1 streams the packed [N, K] weight through the sixteen KernelDMA
+/// lanes and writes product [M, N] back to DRAM. Every field below is a rule
+/// of (M, K, N); `supportsMatvecParity` limits the encoder to the shapes whose
+/// Apple objects confirm those rules.
+namespace h17matmul {
+using U32 = std::uint32_t;
+using Registers = std::map<U32, U32>;
+
+/// One packed task: the nine H17 header words, the ordinary register writes
+/// and the relocation operands (DMA bases and enables), which the record
+/// grammar emits last with their BAR slot.
+struct Task {
+    std::array<U32, 9> header{};
+    Registers registers;
+    Registers relocations;
+};
+
+constexpr U32 kTileValues = 16;            // fp16 values per execution lane
+constexpr U32 kL2WordBytes = 16;           // smallest L2 row and row skew
+constexpr U32 kKernelLanes = 16;           // KernelDMA lanes 0x5520..0x555c
+constexpr U32 kStagingTileValues = 128;    // staged source tile width
+constexpr U32 kResetWidth = 256;           // width Apple leaves unwritten
+constexpr U32 kKernelLaneBankBytes = 64 * 1024;
+constexpr std::uint64_t kL2BankBytes = 64 * 1024;
+/// Header word 1 is the scheduler's cost: the task's DRAM bytes in units of
+/// 51,200 bytes, rounded down. The program descriptor repeats the compute
+/// task's cost in its unresolved word.
+constexpr std::uint64_t kCostUnitBytes = 51200;
+constexpr U32 kProgramRecordCount = 0x12;
+/// The weight lives in __KERN_0; __TEXT/__const stays a 16 KiB zero section.
+constexpr std::size_t kConstantBytes = 16 * 1024;
+
+// BAR slots: the output surface first, then the input, then __KERN_0; the
+// DMA enable words carry slot 4, as in the H16/H17 convolution tasks.
+constexpr U32 kOutputSlot = 6;
+constexpr U32 kInputSlot = 7;
+constexpr U32 kKernelSlot = 8;
+constexpr U32 kEnableSlot = 4;
+
+// Header words shared with the H16/H17 convolution tasks.
+constexpr U32 kHeaderFirstTask = 0x68;          // words 2 and 4 of task 0
+constexpr U32 kHeaderLastTask = 0x04000000;     // word 2 of the final task
+constexpr U32 kDispatchLimitFinal = 0x00fff860; // word 4 of the final task
+constexpr U32 kHeaderLinkMiddle = 0x00050001;   // word 8, more tasks follow
+constexpr U32 kHeaderLinkFinal = 0x00050009;    // word 8, program ends
+
+U32 align64(U32 value) { return (value + 63) & ~U32(63); }
+
+U32 log2Floor(U32 value) {
+    U32 result = 0;
+    while (value > 1) { value >>= 1; ++result; }
+    return result;
+}
+
+U32 cost(std::uint64_t dramBytes) {
+    return static_cast<U32>(dramBytes / kCostUnitBytes);
+}
+
+/// Bytes of one L2 row of the staged x: M halfwords, padded to the 16-byte
+/// L2 word; a row wider than one word is padded to 64 bytes and skewed by
+/// one more word.
+U32 stagedRowBytes(U32 rows) {
+    const U32 bytes = rows * 2;
+    return bytes <= kL2WordBytes ? kL2WordBytes : align64(bytes) + kL2WordBytes;
+}
+
+/// Header word 7 of the staging task lists the 64 KiB L2 banks its result
+/// occupies, which the compute task waits on.
+U32 l2BankMask(std::uint64_t bytes) {
+    const std::uint64_t banks = (bytes + kL2BankBytes - 1) / kL2BankBytes;
+    if (banks == 0 || banks > 31)
+        throw std::logic_error("H17 matmul staging exceeds the L2 bank mask");
+    return (U32(1) << banks) - 1;
+}
+
+/// Writes the registers of `source` in [first, last] as one packed record:
+/// dense when the addresses are consecutive, else a scatter record whose
+/// mask names each later word relative to the first.
+void appendRecord(std::vector<U32> &words, const Registers &source, U32 first,
+                  U32 last, U32 slot = 0) {
+    std::vector<U32> addresses;
+    for (auto entry = source.lower_bound(first);
+         entry != source.end() && entry->first <= last; ++entry)
+        addresses.push_back(entry->first);
+    if (addresses.empty()) return;
+    const U32 base = addresses.front();
+    U32 header = fields::recordAddress.value(base / 4);
+    if (slot)
+        header |= fields::barPresent.value(1) | fields::barSlot.value(slot);
+    if (addresses.back() - base == 4 * (addresses.size() - 1)) {
+        if (addresses.size() > 64)
+            throw std::logic_error("H17 matmul dense record is too long");
+        header |= fields::denseCountMinusOne.value(
+            static_cast<U32>(addresses.size() - 1));
+    } else {
+        U32 mask = 0;
+        for (std::size_t index = 1; index != addresses.size(); ++index) {
+            const U32 delta = (addresses[index] - base) / 4;
+            if (delta > 16)
+                throw std::logic_error("H17 matmul scatter record is too wide");
+            mask |= U32(1) << (delta - 1);
+        }
+        header |= fields::scatterPresent.value(1) |
+                  fields::scatterMask.value(mask);
+    }
+    words.push_back(header);
+    for (U32 address : addresses) words.push_back(source.at(address));
+}
+
+/// The record order of Apple's H16/H17 task grammar. The staging task splits
+/// its L2 block after the two role words; the compute task splits it after
+/// the source window.
+std::vector<U32> pack(Task task, U32 index, bool staging) {
+    std::vector<U32> words(task.header.begin(), task.header.end());
+    const auto &r = task.registers;
+    appendRecord(words, r, 0x5500, 0x5540);
+    appendRecord(words, r, 0x5544, 0x555c);
+    appendRecord(words, r, 0x5564, 0x55dc);
+    appendRecord(words, r, 0x0004, 0x000c);
+    appendRecord(words, r, 0x0014, 0x004c);
+    appendRecord(words, r, 0x4d08, 0x4d1c);
+    appendRecord(words, r, 0x4d68, 0x4d68);
+    if (staging) {
+        appendRecord(words, r, 0x4104, 0x4108);
+        appendRecord(words, r, 0x4110, 0x415c);
+    } else {
+        appendRecord(words, r, 0x4104, 0x4120);
+        appendRecord(words, r, 0x4148, 0x415c);
+    }
+    appendRecord(words, r, 0x4900, 0x4910);
+    appendRecord(words, r, 0x5110, 0x5150);
+    appendRecord(words, r, 0x5900, 0x592c);
+    const auto &d = task.relocations;
+    appendRecord(words, d, 0x5510, 0x5514, kKernelSlot);
+    appendRecord(words, d, 0x4d10, 0x4d14, kInputSlot);
+    appendRecord(words, d, 0x5108, 0x510c, kOutputSlot);
+    appendRecord(words, d, 0x4d00, 0x4d00, kEnableSlot);
+    appendRecord(words, d, 0x5100, 0x5100, kEnableSlot);
+    if (words.size() > fields::taskWordCount.mask() >> fields::taskWordCount.lsb)
+        throw std::logic_error("H17 matmul task exceeds its word count field");
+    words[0] = fields::taskWordCount.value(static_cast<U32>(words.size())) |
+               fields::taskIdentifier.value(index);
+    return words;
+}
+
+/// Task 0: DMA x [M, K] in, pass it through the NE as M channels of a
+/// K-wide surface, and leave it in L2 as K rows of `row` bytes from 0.
+Task stagingTask(MatvecShape shape) {
+    const U32 m = shape.rows, k = shape.reduction;
+    const U32 row = stagedRowBytes(m);
+    const U32 staged = k * row;
+    const U32 outputGroups = log2Floor(std::max<U32>(1, m / kTileValues));
+    Task task;
+    task.header = {0, cost(std::uint64_t(2) * m * k), kHeaderFirstTask, 0,
+                   kHeaderFirstTask, 0, 0, l2BankMask(staged),
+                   kHeaderLinkMiddle};
+    auto &r = task.registers;
+    if (k != kResetWidth) r[0x0004] = r[0x0014] = k;
+    r[0x0008] = r[0x0018] = 1;
+    r[0x000c] = r[0x001c] = m;
+    // Bit 14 selects the per-channel pass (as in depthwise convolution);
+    // bits 16 up count the 16-channel output groups.
+    r[0x0030] = 0x4000 | (U32(1) << outputGroups) << 16;
+    r[0x0034] = 1;
+    // Common schedule: family and H17 bits always; one row issues no
+    // repeats, up to one lane of rows issue class 3, wider tiles class 2
+    // with bit 29.
+    U32 common = 0x10000000 | fields::scheduleFamily.value(1);
+    if (m > kTileValues)
+        common |= 0x20000000 | fields::scheduleIssueClass.value(2) |
+                  fields::scheduleInnerRepeat.value(2);
+    else if (m > 1)
+        common |= fields::scheduleIssueClass.value(3) |
+                  fields::scheduleInnerRepeat.value(3);
+    r[0x003c] = common;
+    r[0x0040] = outputGroups;
+    r[0x004c] = 0x200000;
+    // L2: x lands after the staged region; the source tile is 128 values
+    // wide with one tile row per channel.
+    const U32 sourceRow = 2 * std::min(k, kStagingTileValues);
+    r[0x4104] = 0x500172;
+    r[0x4108] = 0x500130;
+    r[0x4110] = staged;
+    r[0x4114] = sourceRow;
+    r[0x4118] = r[0x411c] = r[0x4120] = m * sourceRow;
+    r[0x4148] = 0x500170;
+    r[0x4150] = row;
+    r[0x4904] = 0x103c0c;
+    r[0x4910] = 0x3c00;
+    // TileDMA source: x is one row per channel, so only the channel stride
+    // is written, and only when there is more than one row.
+    r[0x4d08] = 0xce;
+    if (m > 1) r[0x4d1c] = 2 * k;
+    r[0x4d68] = 0x1002031;
+    task.relocations = {{0x4d00, 0x21}, {0x4d10, 0}, {0x4d14, 0}};
+    return task;
+}
+
+/// Task 1: read the staged rows from L2, multiply by the kernel lanes and
+/// write product [M, N] to DRAM.
+Task computeTask(MatvecShape shape) {
+    const U32 m = shape.rows, k = shape.reduction, n = shape.columns;
+    const U32 stage = 1;
+    const std::uint64_t weightBytes = std::uint64_t(2) * k * n;
+    const U32 laneBytes = static_cast<U32>(weightBytes / kKernelLanes);
+    Task task;
+    task.header = {0, cost(weightBytes + std::uint64_t(2) * m * n),
+                   kHeaderLastTask, 0, kDispatchLimitFinal, 0, 0, 0,
+                   kHeaderLinkFinal};
+    auto &r = task.registers;
+    r[0x0004] = r[0x0014] = m;
+    r[0x0008] = r[0x0018] = 1;
+    r[0x000c] = k;
+    r[0x001c] = n;
+    r[0x0034] = 1;
+    // Bit 2 is set while each kernel lane holds at most one 64 KiB bank.
+    r[0x003c] = 0x10000000 | fields::scheduleFamily.value(1) |
+                fields::scheduleLowWidthTail.value(
+                    laneBytes <= kKernelLaneBankBytes);
+    r[0x0040] = log2Floor(kKernelLanes);
+    r[0x004c] = 0x200000;
+    r[0x4104] = 0x120;
+    r[0x4114] = stagedRowBytes(m);
+    r[0x4148] = 0x14a;
+    r[0x414c] = k * stagedRowBytes(m);
+    r[0x4900] = 0x10000082;
+    r[0x4904] = 0x103c00;
+    r[0x4910] = 0x3c00;
+    if (m > 1) r[0x5114] = 2 * n;
+    r[0x5138] = 0x1302031;
+    r[0x5500] = (stage + 1) << 16 | 0x2c0;
+    for (U32 lane = 0; lane != kKernelLanes; ++lane) {
+        r[0x5520 + 4 * lane] = stage << 16 | 0x21;
+        if (lane) r[0x5560 + 4 * lane] = lane * laneBytes;
+        r[0x55a0 + 4 * lane] = laneBytes;
+    }
+    r[0x5900] = 0x12;
+    r[0x5904] = 0xa000a0;
+    r[0x5908] = stage << 16 | 0xe0;
+    r[0x5918] = 0;
+    r[0x5928] = 0x7f0000;
+    r[0x592c] = 0x20010701;
+    task.relocations = {{0x5100, 0x21 | stage << 16 | U32(1) << 24},
+                        {0x5108, 0}, {0x510c, 0}, {0x5510, 0}, {0x5514, 0}};
+    return task;
+}
+
+bool supported(MatvecShape shape) {
+    const auto side = [](U32 value) {
+        return value == 256 || value == 512 || value == 1024;
+    };
+    return (shape.rows == 1 || shape.rows == 2 || shape.rows == 8 ||
+            shape.rows == 64) && side(shape.reduction) && side(shape.columns);
+}
+
+Program encode(MatvecShape shape, const std::uint8_t *weights,
+               std::size_t weightBytes) {
+    const Task compute = computeTask(shape);
+    // Sixteen zero bytes open the H17 stream; tasks start on 16 bytes.
+    std::vector<U32> text(4, 0);
+    const auto staging = pack(stagingTask(shape), 0, true);
+    text.insert(text.end(), staging.begin(), staging.end());
+    text.resize((text.size() + 3) & ~std::size_t(3), 0);
+    const auto computeWords = pack(compute, 1, false);
+    text.insert(text.end(), computeWords.begin(), computeWords.end());
+    Program program = streamProgram(text.data(), text.size(), 2,
+                                    kProgramRecordCount, compute.header[1]);
+    program.constants.assign(kConstantBytes, 0);
+    // The kernel table holds H14's constant-section permutation unchanged.
+    program.kernelTable = packMatvecWeights(shape, weights, weightBytes);
+    return program;
+}
+} // namespace h17matmul
 
 std::uint32_t loadLE32(const std::vector<std::uint8_t> &bytes, std::size_t offset) {
     std::uint32_t value = 0;
@@ -537,7 +798,12 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
 }
 
 bool supportsMatvecParity(MatvecShape shape, Generation generation) {
-    return matvecTemplate(shape, generation);
+    switch (generation) {
+        case Generation::H14: return matvecTemplate(shape);
+        case Generation::H17: return h17matmul::supported(shape);
+        case Generation::H18: return false;
+    }
+    throw std::logic_error("unknown parity generation");
 }
 
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
@@ -582,19 +848,18 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
 
 Program encodeMatvecParity(MatvecShape shape, const std::uint8_t *weights,
                            std::size_t weightBytes, Generation generation) {
-    const auto *source = matvecTemplate(shape, generation);
-    if (!source)
+    if (!supportsMatvecParity(shape, generation))
         throw std::invalid_argument(std::string(generationName(generation)) +
             " matmul geometry is outside the decoded parity envelope");
-    Program program = streamProgram(source->text, source->textWords,
-                                    source->taskCount,
-                                    source->programRecordCount,
-                                    source->unresolvedDescriptorWord);
-    if (generation == Generation::H14) {
-        program.constants = packMatvecWeights(shape, weights, weightBytes);
+    Program program;
+    if (generation == Generation::H17) {
+        program = h17matmul::encode(shape, weights, weightBytes);
     } else {
-        program.constants.assign(source->constantBytes, 0);
-        program.kernelTable = packMatvecWeights(shape, weights, weightBytes);
+        const auto *source = matvecTemplate(shape);
+        program = streamProgram(source->text, source->textWords,
+                                source->taskCount, source->programRecordCount,
+                                source->unresolvedDescriptorWord);
+        program.constants = packMatvecWeights(shape, weights, weightBytes);
     }
     program.inputs = {matvecTensor(5, shape.rows, shape.reduction)};
     program.output = matvecTensor(4, shape.rows, shape.columns);
