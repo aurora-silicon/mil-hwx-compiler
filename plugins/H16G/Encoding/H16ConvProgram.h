@@ -64,6 +64,10 @@ struct Layer {
         PoolShape shape{};
         bool continuationSync = false; // vane's later-task port configs, not the standalone ones
     } pool{};
+    // H17 linked chains only: the last layer is a dense 1x1 classifier on the
+    // pooled 1x1 surface, split into NE tasks of at most 512 outputs. The
+    // pool before it becomes a middle task.
+    bool classifier = false;
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -345,7 +349,9 @@ h13::Program encodeConvQuant(Generation generation, ConvShape shape,
                              Layer *layerOut = nullptr);
 // One program of the encoded standalone layers linked through DRAM scratch
 // (slot 3, two ping-pong regions) with the DependencyMode edge form, which
-// ran exactly on the J700 (MobileNetV1 224, 28 tasks).
+// ran exactly on the J700 (MobileNetV1 224, 28 tasks). On H17 the chain may
+// end in a PE tail, a pool, or a pool and a sliced classifier (several tasks
+// for one layer; the layout gives each layer's first task and task count).
 h13::Program linkDramChain(Generation generation, const std::vector<Layer> &layers,
                            const std::vector<h13::Program> &programs,
                            std::vector<h13::LinkedLayer> *layout);
@@ -387,4 +393,16 @@ std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape
                         std::uint32_t *outH = nullptr, std::uint32_t *outW = nullptr);
 /// Standalone program: input 5, output 4.
 h13::Program encodePool(Generation generation, PoolOp op, const PoolShape &shape);
+/// Empty when encodeClassifier covers the conv: H17, dense 1x1 on a 1x1
+/// surface, Cin 1024 or 1280, Cout 1000 or 1024.
+std::string classifierRefusal(Generation generation, ConvShape shape);
+/// Output-channel widths of the classifier's NE tasks, in order.
+std::vector<std::uint32_t> classifierSliceWidths(Generation generation, ConvShape shape);
+/// The sliced classifier as a layer of a linked chain after a pool. The
+/// returned program only carries the kernel section and surfaces for the
+/// linker; it is not dispatchable on its own.
+h13::Program encodeClassifier(Generation generation, ConvShape shape,
+                              const std::uint8_t *weights, std::size_t weightBytes,
+                              const std::uint8_t *bias, std::size_t biasBytes,
+                              Layer *layer = nullptr);
 }

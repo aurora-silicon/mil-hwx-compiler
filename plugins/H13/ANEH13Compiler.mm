@@ -18,6 +18,9 @@
 static thread_local int gConvGeneration = 0;
 // H16G/H17 layers encoded in this compile, in order, for --schedule linked.
 static thread_local std::vector<ane::h16::Layer> gConvLayers;
+// H17 --schedule linked: result name of the final 1x1 classifier conv after a
+// pooled head; that conv lowers to the sliced classifier.
+static thread_local std::string gH17ClassifierHead;
 static ane::h16::Generation convGeneration() {
     return gConvGeneration == 17 ? ane::h16::Generation::H17
                                 : ane::h16::Generation::H16G;
@@ -2662,6 +2665,34 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         const std::uint32_t reduction = convolution.shape.input.channels /
             convolution.shape.groups * convolution.shape.kernel *
             convolution.shape.kernelWidth;
+        if (gConvGeneration == 17 && !gH17ClassifierHead.empty() &&
+            gH17ClassifierHead == operation.results[0].name.UTF8String) {
+            NSData *weights = resolvedConstants[convolution.weight.name];
+            if (!weights) {
+                weights = [ANEBlobResolver loadConstantForOperation:convolution.weight.producer
+                    expectedBytes:convolution.shape.output.channels * reduction * 2
+                    modelRoot:modelRoot diagnostics:diagnostics];
+                if (!weights) return NO;
+                resolvedConstants[convolution.weight.name] = weights;
+            }
+            NSData *biasData = nil;
+            if (convolution.bias) {
+                biasData = perChannelConstantData(convolution.bias,
+                    convolution.shape.output.channels, modelRoot, diagnostics,
+                    resolvedConstants);
+                if (!biasData) return NO;
+            }
+            ane::h16::Layer layer;
+            program = ane::h16::encodeClassifier(convGeneration(), convolution.shape,
+                static_cast<const std::uint8_t *>(weights.bytes), weights.length,
+                static_cast<const std::uint8_t *>(biasData.bytes), biasData.length, &layer);
+            gConvLayers.push_back(layer);
+            *inputsOut = @[x];
+            *constantInputOut = nil;
+            *constantDataOut = nil;
+            *manifestOperationOut = name;
+            return YES;
+        }
         if (gConvGeneration && quantizedWeight(convolution.weight)) {
             std::vector<std::uint8_t> codes;
             ane::h16::QuantWeights quantized;
@@ -3515,8 +3546,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         return reject(diagnostics, @"formula conv target must be H16G or H17");
     struct Scope {
         int previous;
-        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); }
-        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); }
+        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); gH17ClassifierHead.clear(); }
+        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); gH17ClassifierHead.clear(); }
     } scope([target isEqualToString:@"H17"] ? 17 : 16);
     if (![format isEqualToString:@"hwx"])
         return reject(diagnostics, @"H16G/H17 formula conv packages require HWX", nil, convDiagnostic());
@@ -3645,12 +3676,32 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
 
     if (gConvGeneration) {
         NSHashTable<ANEGraphOperation *> *fused = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        // H17 linked: a pool whose result feeds the final conv (a pooled head
+        // and its sliced classifier).
+        ANEGraphOperation *poolBeforeClassifier = nil;
+        if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+            sourceOperations.count >= 3) {
+            ANEGraphOperation *last = sourceOperations.lastObject;
+            ANEGraphOperation *before = sourceOperations[sourceOperations.count - 2];
+            if ([last.operationName isEqualToString:@"conv"] &&
+                last.operands[@"x"].value == before.results[0] &&
+                ([before.operationName isEqualToString:@"max_pool"] ||
+                 [before.operationName isEqualToString:@"avg_pool"] ||
+                 [before.operationName isEqualToString:@"reduce_mean"]))
+                poolBeforeClassifier = before;
+        }
         for (ANEGraphOperation *candidate in sourceOperations) {
             if ([candidate.operationName isEqualToString:@"conv"]) {
                 H13ConvPlan plan{};
                 if (!convParityPlan(candidate, &plan))
                     return reject(diagnostics, @"H16G/H17 conv requires rank-4 batch-one fp16 SAME, zero explicit pads and unit dilation", candidate, convDiagnostic());
-                const auto refusal=quantizedWeight(plan.weight)
+                const bool classifierHead = poolBeforeClassifier &&
+                    candidate == sourceOperations.lastObject;
+                const auto refusal=classifierHead
+                    ? (quantizedWeight(plan.weight)
+                        ? std::string("a sliced classifier takes fp16 weights")
+                        : ane::h16::classifierRefusal(convGeneration(), plan.shape))
+                    : quantizedWeight(plan.weight)
                     ? ane::h16::quantConvRefusal(convGeneration(), plan.shape)
                     : ane::h16::executableRefusal(plan.shape);
                 if (!refusal.empty())
@@ -3671,7 +3722,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             } else if (gConvGeneration == 17 &&
                        (sourceOperations.count == 1 ||
                         ([schedule isEqualToString:@"linked"] &&
-                         candidate == sourceOperations.lastObject)) &&
+                         candidate == sourceOperations.lastObject) ||
+                        candidate == poolBeforeClassifier) &&
                        ([candidate.operationName isEqualToString:@"max_pool"] ||
                         [candidate.operationName isEqualToString:@"avg_pool"] ||
                         [candidate.operationName isEqualToString:@"reduce_mean"])) {
@@ -3723,7 +3775,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
 
     BOOL chainSchedule = [schedule isEqualToString:@"chain"];
-    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO, linkedPoolTail = NO;
+    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO, linkedPoolTail = NO, linkedPoolHead = NO;
     if (linkedSchedule) {
         if (function.inputs.count != 1 || function.returnValues.count != 1)
             return reject(diagnostics,
@@ -3759,6 +3811,32 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 linkedPoolTail = YES;
                 current = candidate.results[0];
                 continue;
+            }
+            // H17: or in a pool followed by a final dense 1x1 classifier
+            // conv of the pooled 1x1 surface (sliced into NE tasks).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                sourceOperations.count >= 2 &&
+                candidate == sourceOperations[sourceOperations.count - 2] && convolutions &&
+                candidate.operands[@"x"].value == current &&
+                poolPlan(candidate, nullptr, nullptr, nullptr)) {
+                ANEGraphOperation *head = sourceOperations.lastObject;
+                H13ConvPlan plan{};
+                if ([head.operationName isEqualToString:@"conv"] &&
+                    head.operands[@"x"].value == candidate.results[0] &&
+                    convParityPlan(head, &plan)) {
+                    const auto why = quantizedWeight(plan.weight)
+                        ? std::string("quantized weights are not sliced")
+                        : ane::h16::classifierRefusal(convGeneration(), plan.shape);
+                    if (!why.empty())
+                        return reject(diagnostics,
+                            [@"H17 linked scheduling continues a pool only into a final sliced classifier: "
+                                stringByAppendingString:@(why.c_str())],
+                            head, @"h13.linked-outside-envelope");
+                    linkedPoolHead = YES;
+                    gH17ClassifierHead = head.results[0].name.UTF8String;
+                    current = candidate.results[0];
+                    continue;
+                }
             }
             BOOL conv = [kind isEqualToString:@"conv"];
             if ((!conv && ![kind isEqualToString:@"relu"] &&
@@ -5170,6 +5248,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     !(linkedPeTail && record == programRecords.lastObject &&
                       [record[@"encoder"] isEqualToString:@"h17-formula-pe"]) &&
                     !(linkedPoolTail && record == programRecords.lastObject &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pool"]) &&
+                    !(linkedPoolHead && programRecords.count >= 2 &&
+                      record == programRecords[programRecords.count - 2] &&
                       [record[@"encoder"] isEqualToString:@"h17-formula-pool"]))
                     throw std::invalid_argument(
                         "h13.linked-outside-envelope: every linked layer must be a formula-built convolution");
