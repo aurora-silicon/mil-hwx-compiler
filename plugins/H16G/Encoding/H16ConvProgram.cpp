@@ -1653,20 +1653,34 @@ ResNet50Program encodeResNet50(
     result.scratchBytes=0x188000;
     return result;
 }
+namespace { Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset); }
 Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                               DramEdgeForm form, U32 scratchRegionBytes) {
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
     if (layers.size()<2) throw std::invalid_argument("a DRAM chain needs two or more layers");
-    for (const auto &l:layers) if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
-    const bool h17=gen==Generation::H17;
     const unsigned count=static_cast<unsigned>(layers.size());
+    for (unsigned i=0;i<count;++i) {
+        const auto &l=layers[i];
+        if (l.pe.enabled) {
+            if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly)
+                throw std::invalid_argument("a PE layer is only the last task of an H17 DependencyOnly chain");
+        } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
+    }
+    const bool h17=gen==Generation::H17;
     Description out;
     out.stream=streamPrologue(gen);
     U32 kernelBase=0;
     for (unsigned i=0;i<count;++i) {
         const auto s=layers[i].shape;
         const bool first=i==0,last=i+1==count;
+        if (layers[i].pe.enabled) {
+            Task t=peChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes);
+            out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+            out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+            out.tasks.push_back(std::move(t));
+            continue;
+        }
         // Each task keeps its measured standalone form (dense kernels) and
         // gains the chain's ID, header and DRAM edge fields (r2, DRAM chain).
         Task t=task(gen,layers[i],true,0,1,0,0,kernelBase,0,0);
@@ -2414,7 +2428,8 @@ PeGeometry peGeometry(h13::ElementwiseShape s) {
     g.l2Bytes=g.result+((ring+63)&~U64(63));
     return g;
 }
-void pePack(Task &t) {
+void pePack(Task &t, U32 source1Flags=0x23000000, U32 source2Flags=0x23800000,
+            U32 resultFlags=0x24000000, bool source2Twice=true) {
     t.bytes.clear();
     for (U32 h : t.header) word(t.bytes,h);
     const auto put=[&t](std::initializer_list<U32> list, U32 flags=0) {
@@ -2431,10 +2446,11 @@ void pePack(Task &t) {
     put({0x5900,0x5904,0x5908,0x5918,0x5928,0x592c});
     // BAR slots follow the HWX binding order x, y, result (6, 7, 8);
     // Apple's own objects bind the result before y.
-    put({0x4d10,0x4d14},0x23000000);
-    // Apple's stream carries the source 2 base record twice.
-    put({0x4d28,0x4d2c},0x23800000); put({0x4d28,0x4d2c},0x23800000);
-    put({0x5108,0x510c},0x24000000);
+    put({0x4d10,0x4d14},source1Flags);
+    // Apple's standalone stream carries the source 2 base record twice.
+    put({0x4d28,0x4d2c},source2Flags);
+    if (source2Twice) put({0x4d28,0x4d2c},source2Flags);
+    put({0x5108,0x510c},resultFlags);
     put({0x4d00},0x22000000); put({0x4d04},0x22000000); put({0x5100},0x22000000);
     if (t.bytes.size()/4 > 0x7ff) throw std::invalid_argument("task exceeds TaskSize");
     t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
@@ -2479,6 +2495,30 @@ Task peBinaryTask(Generation gen, PeBinaryOp op, h13::ElementwiseShape s, unsign
     r[0x5100]=0x1000000 | taskId<<16 | 0x21;
     pePack(t);
     return t;
+}
+namespace {
+// Last task of a linked DRAM chain (a residual skip): one source is the
+// previous layer's result in scratch (BAR 3), the other the program input
+// (BAR 6, the slot of task 0's source), the result the program output
+// (BAR 7). The rules follow aurora-silicon/vane 5d9e6f9 Vane/Graph.lean
+// (MIT License, Copyright (c) 2026 Bartosz Nitka): the scratch source has
+// depKind 2 and the consumer's task ID, the source 2 base record is written
+// once, a last-only header, and 0x5908 carries the task ID. The standalone
+// port configs stay unless continuationSync asks for vane's later-task form
+// (both sources wait for the NE, which vane sets for an L2 stage overlap).
+Task peChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) {
+    Task t=peBinaryTask(gen,l.pe.op,l.pe.shape,i);
+    auto &r=t.registers;
+    t.header={i,0,0x04000000,0,kDispatchLimitFinal,0,0,0,9};
+    const U32 scratchDependency=0x20000000u | i<<16 | 0x21;
+    if (l.pe.skipFirst) { r[0x4d04]=scratchDependency; r[0x4d28]=scratchOffset; }
+    else { r[0x4d00]=scratchDependency; r[0x4d10]=scratchOffset; }
+    r[0x5908]=i<<16 | 0xe0;
+    if (l.pe.continuationSync) { r[0x4104]=0x162; r[0x4108]=0x162; r[0x4148]=0x14a; }
+    pePack(t,l.pe.skipFirst ? 0x23000000u : 0x21800000u,
+           l.pe.skipFirst ? 0x21800000u : 0x23000000u,0x23800000u,false);
+    return t;
+}
 }
 h13::Program encodePeBinary(Generation gen, PeBinaryOp op, h13::ElementwiseShape s) {
     Task t=peBinaryTask(gen,op,s,0);

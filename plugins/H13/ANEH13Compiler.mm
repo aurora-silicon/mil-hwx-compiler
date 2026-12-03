@@ -2445,6 +2445,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     ane::h13::ElementwiseShape peShape{};
     if (gConvGeneration == 17 && peBinaryPlan(operation, &peOperation, &peShape)) {
         program = ane::h16::encodePeBinary(convGeneration(), peOperation, peShape);
+        ane::h16::Layer layer{};
+        layer.pe.enabled = true;
+        layer.pe.op = peOperation;
+        layer.pe.shape = peShape;
+        gConvLayers.push_back(layer);
         *inputsOut = @[x, y];
         *constantInputOut = nil;
         *constantDataOut = nil;
@@ -3559,9 +3564,13 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         function.returnValues, &fusion) &&
                     (!fusion.clip || (gConvGeneration == 17 && !quantizedWeight(plan.weight))))
                     [fused addObject:fusion.consumer];
-            } else if (gConvGeneration == 17 && sourceOperations.count == 1 &&
+            } else if (gConvGeneration == 17 &&
+                       (sourceOperations.count == 1 ||
+                        ([schedule isEqualToString:@"linked"] &&
+                         candidate == sourceOperations.lastObject)) &&
                        peBinaryPlan(candidate, nullptr, nullptr)) {
-                // A standalone two-source PE op (add, sub, mul, maximum, minimum).
+                // A standalone two-source PE op (add, sub, mul, maximum,
+                // minimum), or the residual tail of a linked chain.
             } else if (![fused containsObject:candidate]) {
                 return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights, and a standalone same-shape add/sub/mul/maximum/minimum)", candidate, convDiagnostic());
             }
@@ -3605,6 +3614,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
 
     BOOL chainSchedule = [schedule isEqualToString:@"chain"];
+    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO;
     if (linkedSchedule) {
         if (function.inputs.count != 1 || function.returnValues.count != 1)
             return reject(diagnostics,
@@ -3614,6 +3624,24 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         NSUInteger convolutions = 0;
         for (ANEGraphOperation *candidate in sourceOperations) {
             NSString *kind = candidate.operationName;
+            // H17: the chain may end in a two-source PE op of the chain
+            // result and the program input (a residual skip).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                candidate == sourceOperations.lastObject && convolutions &&
+                peBinaryPlan(candidate, nullptr, nullptr)) {
+                ANEGraphValue *x = candidate.operands[@"x"].value;
+                ANEGraphValue *y = candidate.operands[@"y"].value;
+                ANEGraphValue *skip = function.inputs[0];
+                if (x == current && y == skip) linkedPeSkipFirst = NO;
+                else if (y == current && x == skip) linkedPeSkipFirst = YES;
+                else
+                    return reject(diagnostics,
+                        @"H17 linked scheduling ends in a two-source op only of the chain result and the program input",
+                        candidate, @"h13.linked-outside-envelope");
+                linkedPeTail = YES;
+                current = candidate.results[0];
+                continue;
+            }
             BOOL conv = [kind isEqualToString:@"conv"];
             if ((!conv && ![kind isEqualToString:@"relu"] &&
                     ![kind isEqualToString:@"clip"]) ||
@@ -3629,7 +3657,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     candidate, @"h13.linked-outside-envelope");
             current = candidate.results[0];
         }
-        if (convolutions < (linkedRing ? 1u : 2u) ||
+        if (convolutions < (linkedRing || linkedPeTail ? 1u : 2u) ||
             current != function.returnValues[0])
             return reject(diagnostics,
                 linkedRing
@@ -5003,9 +5031,18 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     "h13.linked-outside-envelope: linked program bookkeeping is inconsistent");
             for (NSDictionary *record in programRecords)
                 if (![record[@"encoder"] isEqualToString:
-                        gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv"])
+                        gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv"] &&
+                    !(linkedPeTail && record == programRecords.lastObject &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pe"]))
                     throw std::invalid_argument(
                         "h13.linked-outside-envelope: every linked layer must be a formula-built convolution");
+            if (linkedPeTail) {
+                if (gConvLayers.empty() || !gConvLayers.back().pe.enabled)
+                    throw std::logic_error("h17.linked: the PE tail has no layer record");
+                gConvLayers.back().pe.skipFirst = linkedPeSkipFirst;
+                const char *sync = getenv("MILHWXC_H17_PE_TAIL_SYNC");
+                gConvLayers.back().pe.continuationSync = sync && !strcmp(sync, "continuation");
+            }
             std::vector<ane::h13::LinkedLayer> layout;
             if (gConvGeneration && gConvLayers.size() != chainPrograms.size())
                 throw std::logic_error(

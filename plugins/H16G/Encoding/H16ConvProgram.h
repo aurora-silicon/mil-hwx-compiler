@@ -9,6 +9,12 @@
 namespace ane::h16 {
 enum class Generation { H16G, H17 };
 using ConvShape = h13::ConvShape;
+/// H17 two-source Planar Engine elementwise op (0x4500 PeOp) on two fp16
+/// tensors of one shape: result = source1 op source2.
+enum class PeBinaryOp : std::uint32_t {
+    Add = 0x00080000, Sub = 0x000c0000, Mul = 0x00080004,
+    Max = 0x00080008, Min = 0x0008000c,
+};
 struct Layer {
     ConvShape shape;
     bool relu = false;
@@ -30,6 +36,15 @@ struct Layer {
     // Fused activation table (H17 clip / ReLU6): 128 bytes in front of every
     // kernel chunk, enabled by 0x4904 bit 17 in place of the ReLU bit.
     bool lut = false;
+    // H17 linked chains only: the last layer is a two-source PE op of the
+    // chain result and the program input (a residual skip) instead of a conv.
+    struct PeTail {
+        bool enabled = false;
+        PeBinaryOp op = PeBinaryOp::Add;
+        h13::ElementwiseShape shape{};
+        bool skipFirst = false;   // the program input is source 1 (op(skip, chain))
+        bool continuationSync = false; // vane's later-task port configs, not the standalone ones
+    } pe{};
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -336,12 +351,6 @@ std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi);
 h13::Program fuseClipLut(Generation generation, const h13::Program &program,
                          Layer &layer, std::uint16_t lo, std::uint16_t hi);
 
-/// H17 two-source Planar Engine elementwise op (0x4500 PeOp) on two fp16
-/// tensors of one shape: result = source1 op source2.
-enum class PeBinaryOp : std::uint32_t {
-    Add = 0x00080000, Sub = 0x000c0000, Mul = 0x00080004,
-    Max = 0x00080008, Min = 0x0008000c,
-};
 /// Empty when peBinaryTask covers the shape: H17, W <= 256 (one strip) and
 /// the full-height L2 staging of both sources and the result within 2 MiB.
 std::string peBinaryRefusal(Generation generation, h13::ElementwiseShape shape);
