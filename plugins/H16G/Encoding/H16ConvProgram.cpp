@@ -1665,6 +1665,11 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         if (l.pe.enabled) {
             if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly)
                 throw std::invalid_argument("a PE layer is only the last task of an H17 DependencyOnly chain");
+            const auto same=[](h13::ElementwiseShape a, h13::ElementwiseShape b) {
+                return a.channels==b.channels && a.height==b.height && a.width==b.width;
+            };
+            if (!same(l.pe.shape,layers[0].shape.input) || !same(l.pe.shape,layers[i-1].shape.output))
+                throw std::invalid_argument("a PE tail must match the program input and the previous layer's result");
         } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
     }
     const bool h17=gen==Generation::H17;
@@ -2515,8 +2520,9 @@ Task peChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) 
     else { r[0x4d00]=scratchDependency; r[0x4d10]=scratchOffset; }
     r[0x5908]=i<<16 | 0xe0;
     if (l.pe.continuationSync) { r[0x4104]=0x162; r[0x4108]=0x162; r[0x4148]=0x14a; }
-    pePack(t,l.pe.skipFirst ? 0x23000000u : 0x21800000u,
-           l.pe.skipFirst ? 0x21800000u : 0x23000000u,0x23800000u,false);
+    t.sourceSlotFlags=l.pe.skipFirst ? 0x23000000u : 0x21800000u;
+    t.resultSlotFlags=0x23800000u;
+    pePack(t,t.sourceSlotFlags,l.pe.skipFirst ? 0x21800000u : 0x23000000u,t.resultSlotFlags,false);
     return t;
 }
 }
