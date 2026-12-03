@@ -1662,6 +1662,8 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
     if (layers.size()<2) throw std::invalid_argument("a DRAM chain needs two or more layers");
+    // Task IDs go into 8-bit dependency fields (bits 23:16).
+    if (layers.size()>256) throw std::invalid_argument("a DRAM chain has at most 256 tasks");
     const unsigned count=static_cast<unsigned>(layers.size());
     for (unsigned i=0;i<count;++i) {
         const auto &l=layers[i];
@@ -2711,6 +2713,7 @@ namespace {
 // no source 2 config).
 Task poolTask(Generation gen, PoolOp op, const PoolShape &s, bool chained, unsigned i,
               U32 scratchOffset, bool continuationSync) {
+    if (i>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
     PoolPlanFull f;
     if (auto why=poolPlanFor(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
     const U32 c=s.channels, k=U32(f.plan.k), tile=U32(f.plan.tile);
