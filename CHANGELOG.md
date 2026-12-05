@@ -4,6 +4,21 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
+  8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
+  encoder builds both tasks from the shape: an L2 staging task for x and a
+  compute task over sixteen kernel lanes, with the cost word, L2 bank mask,
+  strides and kernel-lane offsets computed from rows, reduction and columns.
+  The H14 matvec packer fills the `__KERN_0` kernel table. Task words,
+  descriptors and kernel hashes match the 36 decoded H17 objects.
+  Off-point shapes, batched inputs of rank above 2, `transpose_y = false`
+  and `linear` are refused as `h17.outside-parity-envelope`. On an M5 Pro,
+  objects from `a46d25f` (the earlier template encoder, whose HWX bytes
+  equal this encoder's) ran fp16 add bit-exact, the 1x1024x1024 matmul at
+  relative L2 5.01e-4 and the 64x512x512 matmul at relative L2 3.67e-4, the
+  latter with the transposed-output kernel fix in aurora-silicon/linux#3947.
+  The other 34 matmul shapes, and this encoder itself, have host parity
+  only.
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are
