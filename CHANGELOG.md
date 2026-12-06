@@ -4,28 +4,22 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
-- H17: always write staging task width registers `0x0004` and `0x0014` in the
-  rule-based constant-weight `matmul` encoder, including at `k=256`. Omitting
-  them at `k=256` left both zero in task 0 and caused the Linux ANE driver to
-  refuse `LOAD` (`-ENOEXEC`). The 24 `k=512`/`1024` shapes remain byte-identical
-  to the decoded oracles; all 12 `k=256` shapes (`m` in 1, 2, 8, 64; `n` in
-  256, 512, 1024) ran on an M5 Pro at relative L2 2.86e-4 to 3.08e-4 against
-  float64 (bit-identical across runs).
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a
   compute task over sixteen kernel lanes, with the cost word, L2 bank mask,
   strides and kernel-lane offsets computed from rows, reduction and columns.
   The H14 matvec packer fills the `__KERN_0` kernel table. Task words,
-  descriptors and kernel hashes match the 36 decoded H17 objects.
+  descriptors and kernel hashes match the 24 decoded `k=512`/`1024` H17
+  objects word for word; the 12 `k=256` shapes write task 0's staging width
+  registers `0x0004` and `0x0014` explicitly so the Linux ANE driver accepts
+  them at `LOAD` (omitting them left both zero and failed with `-ENOEXEC`).
   Off-point shapes, batched inputs of rank above 2, `transpose_y = false`
   and `linear` are refused as `h17.outside-parity-envelope`. On an M5 Pro,
-  objects from `a46d25f` (the earlier template encoder, whose HWX bytes
-  equal this encoder's) ran fp16 add bit-exact, the 1x1024x1024 matmul at
-  relative L2 5.01e-4 and the 64x512x512 matmul at relative L2 3.67e-4, the
-  latter with the transposed-output kernel fix in aurora-silicon/linux#3947.
-  The other 34 matmul shapes, and this encoder itself, have host parity
-  only.
+  all 36 matmul shapes ran with aurora-silicon/linux#3947 (all 12 `k=256`
+  shapes at relative L2 2.86e-4 to 3.08e-4 and all 24 `k=512`/`1024` shapes
+  at relative L2 3.58e-4 to 5.01e-4 against float64, bit-identical across
+  runs), and fp16 add ran bit-exact.
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are
