@@ -326,7 +326,6 @@ constexpr U32 kTileValues = 16;            // fp16 values per execution lane
 constexpr U32 kL2WordBytes = 16;           // smallest L2 row and row skew
 constexpr U32 kKernelLanes = 16;           // KernelDMA lanes 0x5520..0x555c
 constexpr U32 kStagingTileValues = 128;    // staged source tile width
-constexpr U32 kResetWidth = 256;           // width Apple leaves unwritten
 constexpr U32 kKernelLaneBankBytes = 64 * 1024;
 constexpr std::uint64_t kL2BankBytes = 64 * 1024;
 /// Header word 1 is the scheduler's cost: the task's DRAM bytes in units of
@@ -462,7 +461,10 @@ Task stagingTask(MatvecShape shape) {
                    kHeaderFirstTask, 0, 0, l2BankMask(staged),
                    kHeaderLinkMiddle};
     auto &r = task.registers;
-    if (k != kResetWidth) r[0x0004] = r[0x0014] = k;
+    // Always write the staging input/output widths explicitly; omitting them
+    // at k=256 leaves both zero in the task descriptor, which the Linux ANE
+    // loader rejects at LOAD (-ENOEXEC).
+    r[0x0004] = r[0x0014] = k;
     r[0x0008] = r[0x0018] = 1;
     r[0x000c] = r[0x001c] = m;
     // Bit 14 selects the per-channel pass (as in depthwise convolution);
