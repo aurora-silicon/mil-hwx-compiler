@@ -4,6 +4,13 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: always write staging task width registers `0x0004` and `0x0014` in the
+  rule-based constant-weight `matmul` encoder, including at `k=256`. Omitting
+  them at `k=256` left both zero in task 0 and caused the Linux ANE driver to
+  refuse `LOAD` (`-ENOEXEC`). The 24 `k=512`/`1024` shapes remain byte-identical
+  to the decoded oracles; all 12 `k=256` shapes (`m` in 1, 2, 8, 64; `n` in
+  256, 512, 1024) ran on an M5 Pro at relative L2 2.86e-4 to 3.08e-4 against
+  float64 (bit-identical across runs).
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a
