@@ -726,30 +726,46 @@ def find_bindings(manifest, name, direction, constants=False):
 
 
 def convert_tensor(binding, data, pack):
-    """Packs dense fp16 into, or reads it back from, the physical surface.
-
-    The elementwise surface holds one element per 64-byte lane; the parity
-    matvec surface holds dense rows, so the row stride comes from the binding.
-    """
+    """Copy dense tensor bytes to or from the padded physical rows."""
     logical, physical = binding['logicalBytes'], binding['allocationBytes']
     require(len(data) == (logical if pack else physical), 'incorrect tensor byte count')
+    element = 1 if binding.get('dtype') == 'bool' else 2
     nchw = binding.get('nchw')
-    width, row = (nchw[3], nchw[5]) if nchw else (1, 64)
+    height, width, plane, stride = nchw[2:] if nchw else (1, 1, 64, 64)
+    tight_planes = plane == height * stride
+    row_bytes = width * element
     result = bytearray(physical if pack else logical)
-    for element in range(logical // 2):
-        dense = element * 2
-        offset = (element // width) * row + (element % width) * 2
+    dense, surface = (data, result) if pack else (result, data)
+    if row_bytes == stride and tight_planes:
         if pack:
-            result[offset:offset + 2] = data[dense:dense + 2]
+            surface[:logical] = dense
         else:
-            result[dense:dense + 2] = data[offset:offset + 2]
+            dense[:] = surface[:logical]
+    elif width == 1 and tight_planes:
+        # Each byte of a lane forms one strided slice across the surface.
+        stop = (logical // element) * stride
+        for byte in range(element):
+            if pack:
+                surface[byte:stop:stride] = dense[byte::element]
+            else:
+                dense[byte::element] = surface[byte:stop:stride]
+    else:
+        for start in range(0, logical, row_bytes):
+            channel, row = divmod(start // row_bytes, height)
+            offset = channel * plane + row * stride
+            count = min(row_bytes, logical - start)
+            if pack:
+                surface[offset:offset + count] = dense[start:start + count]
+            else:
+                dense[start:start + count] = surface[offset:offset + count]
     return result
 
 
 def dense_slice(data, binding, tensors):
     name, offset, count, _ = binding_interval(binding, tensors)
     require(len(data) == tensors[name]['logicalBytes'], 'incorrect dense tensor byte count')
-    return data[offset * 2:(offset + count) * 2]
+    element = 1 if binding.get('dtype') == 'bool' else 2
+    return data[offset * element:(offset + count) * element]
 
 
 def binding_buffer_name(program_index, binding):
@@ -822,7 +838,8 @@ def main():
                                               item['allocationBytes'])
                         dense = convert_tensor(item, physical, False)
                         _, offset, count, _ = binding_interval(item, manifest['tensors'])
-                        data[offset * 2:(offset + count) * 2] = dense
+                        element = 1 if item.get('dtype') == 'bool' else 2
+                        data[offset * element:(offset + count) * element] = dense
                 with args.output.open('xb') as destination:
                     destination.write(data)
                 written = len(data)
