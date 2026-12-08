@@ -19,6 +19,7 @@ from inspect_anec import HEADER, HEADER_BYTES, TILE_BYTES, convert_tensor, valid
 from h13_td import split_h13_tasks, split_h14_tasks, decode_task
 
 SCHEMA = 'mil-hwxc.spatial-package.v1'
+PACKED_SCHEMA = 'mil-hwxc.spatial-package.v2'
 LIMIT = 1 << 29
 
 
@@ -149,12 +150,23 @@ def validate_plan(manifest):
     tensors, kernels = manifest['tensors'], manifest['kernels']
     nodes = 0
 
-    def binding(b, physical, scope, output=False):
-        require(isinstance(b, dict) and set(b) == {'tensor', 'offset', 'count', 'paddingBits'}, 'binding-fields')
+    def binding(b, layout, scope, *, packed=False, output=False):
+        physical = physical_elements(layout)
+        fields = {'tensor', 'offset', 'count', 'paddingBits'}
+        transpose = isinstance(b, dict) and 'transposeRowsOf' in b
+        if transpose:
+            require(packed, 'transpose-contract')
+            fields.add('transposeRowsOf')
+        require(isinstance(b, dict) and set(b) == fields, 'binding-fields')
         require(b['tensor'] in tensors, 'binding-tensor')
         t = tensors[b['tensor']]
         require(uint(b['count']) and 0 < b['count'] <= physical and
                 uint(b['paddingBits'], 65535), 'binding-size')
+        if transpose:
+            span = b['transposeRowsOf']
+            _, channels, height, width = layout['nchw'][:4]
+            require(uint(span) and 1 < span <= channels and b['count'] % span == 0 and
+                    b['count'] // span <= height * width and b['paddingBits'] == 0, 'transpose-shape')
         require(b['paddingBits'] in (0, 0xfc00) and (not output or b['paddingBits'] == 0), 'padding-bits')
         require(not output or t['role'] not in ('input', 'constant'), 'write-to-readonly')
         _, high = offset_bounds(b['offset'], scope)
@@ -179,8 +191,14 @@ def validate_plan(manifest):
                         node['kernel'] < len(kernels), 'dispatch-fields')
                 k = kernels[node['kernel']]
                 require(isinstance(node['inputs'], list) and len(node['inputs']) == len(k['inputs']), 'dispatch-inputs')
-                sources = [binding(b,physical_elements(t),scope) for b,t in zip(node['inputs'], k['inputs'])]
-                dest = binding(node['output'],physical_elements(k['output']),scope,True)
+                packed = (manifest['schema'] == PACKED_SCHEMA and k['kind'] == 'conv' and
+                          k['kernel'] == 1 and k['side'] == 16 and k['groups'] == 1)
+                sources = [binding(b,t,scope,packed=packed) for b,t in zip(node['inputs'], k['inputs'])]
+                dest = binding(node['output'],k['output'],scope,output=True)
+                if 'transposeRowsOf' in node['inputs'][0]:
+                    src = node['inputs'][0]
+                    require(node['output']['count'] == src['count'] // src['transposeRowsOf'],
+                            'transpose-output-count')
                 require(dest not in sources, 'in-place-dispatch')
                 calls += 1
             require(calls <= 1_000_000_000, 'dispatch-count')
@@ -194,8 +212,9 @@ class Package:
         m = self.manifest = json.loads(local_file(self.root, 'manifest.json'))
         require(isinstance(m, dict) and set(m) == {'schema', 'target', 'artifactFormat', 'schedule',
                 'kernels', 'dispatchPlan', 'tensors', 'constants', 'outputs', 'arithmetic'}, 'manifest-fields')
-        require(m['schema'] == SCHEMA and m['target'] in ('H13','H14') and
-                m['artifactFormat'] == 'anec' and m['schedule'] == 'spatial' and
+        require((m['schema'], m['schedule']) in ((SCHEMA, 'spatial'), (PACKED_SCHEMA, 'spatial-packed')) and
+                m['target'] in ('H13','H14') and
+                m['artifactFormat'] == 'anec' and
                 m['arithmetic'] == 'fp16-partials', 'manifest-contract')
         require(isinstance(m['tensors'], dict) and m['tensors'], 'tensors')
         for name, t in m['tensors'].items():
@@ -237,7 +256,7 @@ class Package:
         callback(kernel_record, ANEC_bytes, physical_inputs) -> physical_output.
         Device/session/ownership approval belongs to that caller. This module
         opens no device. Buffer contents stay dense between dispatches, as in
-        the original runner; only contiguous prefixes are copied on the host.
+        the original runner; packed mean inputs transpose equally sized rows during staging.
         """
         import numpy as np
         m = self.manifest
@@ -257,11 +276,27 @@ class Package:
         for index,sources,dest in self.dispatches():
             k = m['kernels'][index]
             physical = []
+            scaled_rows = None
             for src,layout in zip(sources,k['inputs']):
                 name,at,n = src['tensor'],src['offset'],src['count']
                 require(written[name][at:at+n].all(), 'read-before-write')
                 padded = bytearray(struct.pack('<H',src['paddingBits']) * physical_elements(layout))
-                padded[:n*2] = buffers[name][at:at+n].tobytes()
+                values = buffers[name][at:at+n]
+                if 'transposeRowsOf' in src:
+                    span = src['transposeRowsOf']
+                    channels = layout['nchw'][1]
+                    tile = np.frombuffer(padded, dtype='<f2').reshape(channels, -1)
+                    rows = values.reshape(-1, span)
+                    tile[:span, :len(rows)] = rows.T
+                    # The hardware convolution can overflow above half of the
+                    # finite fp16 range even when the mathematical mean fits.
+                    limit = np.finfo(np.float16).max / 2
+                    large = (np.abs(rows) > limit).any(axis=1) & np.isfinite(rows).all(axis=1)
+                    if large.any():
+                        scaled_rows = np.flatnonzero(large)
+                        tile[:span, scaled_rows] = (rows[scaled_rows] * np.float16(.5)).T
+                else:
+                    padded[:n*2] = values.tobytes()
                 binding = {**layout,'logicalBytes':len(padded)}
                 physical.append(bytes(convert_tensor(binding,padded,True)))
             result = dispatch(k,self.payloads[index],physical)
@@ -269,7 +304,15 @@ class Package:
             require(len(result) == layout['allocationBytes'], 'dispatch-output-size')
             dense = convert_tensor({**layout,'logicalBytes':physical_elements(layout)*2},result,False)
             name,at,n = dest['tensor'],dest['offset'],dest['count']
-            buffers[name][at:at+n] = np.frombuffer(dense,dtype='<f2',count=n)
+            values = buffers[name][at:at+n]
+            values[:] = np.frombuffer(dense,dtype='<f2',count=n)
+            if scaled_rows is not None:
+                # A finite mean is bounded by the finite fp16 range. Restore
+                # its exponent in fp32 before the final conversion to fp16.
+                restored = values[scaled_rows].astype(np.float32) * 2
+                require(np.isfinite(restored).all(), 'scaled-mean-overflow')
+                bound = np.finfo(np.float16).max
+                values[scaled_rows] = np.clip(restored, -bound, bound)
             written[name][at:at+n] = True
         require(all(written[n].all() for n in m['outputs']), 'incomplete-output')
         return {n:buffers[n].tobytes() for n in m['outputs']}
@@ -357,7 +400,7 @@ def main():
         result = package.simulate({n:p.read_bytes() for n,p in inputs.items()})
         for n,p in outputs.items():
             p.write_bytes(result[n])
-    print(json.dumps({'schema':SCHEMA,'target':package.manifest['target'],'deviceCalls':False,
+    print(json.dumps({'schema':package.manifest['schema'],'target':package.manifest['target'],'deviceCalls':False,
                       'kernels':len(package.manifest['kernels']),'dispatches':package.dispatch_count,
                       'simulated':args.simulate},sort_keys=True))
 

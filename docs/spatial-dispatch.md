@@ -61,7 +61,23 @@ Upsampling accepts the CPU reference's scale and align/half-pixel forms.
 
 ## MobileNet head and numerical contract
 
-Spatial mean over axes 2/3 uses constant matrix weights; the spatial extent
+With `--schedule spatial-packed`, the compiler emits
+`mil-hwxc.spatial-package.v2`. For a mean over axes 2/3 with at least 256
+rows (batch times channels) and a spatial extent of 2 through 64 elements,
+each dispatch reduces up to 256 independent rows. Its input binding specifies
+`transposeRowsOf`, the number of consecutive elements per source row.
+The runner stages each row at one position of a 16 × 16 grid, with its
+elements in separate channels. Unused channels and positions are zero.
+A 1 × 1 convolution returns the means in output channel zero. All positions use the
+same reciprocal rounded down to fp16. The coefficient differs from the exact
+reciprocal by less than one fp16 spacing. On H13 and H14 the physical
+primitive can return infinity for a finite mean above 32,752. During staging
+the runner halves every element of a finite row containing a magnitude above
+32,752, then restores that row's output exponent and clamps to the finite
+fp16 range on readback. Other rows keep their original scale. Every reduction
+executes on the ANE. The final dispatch stores only the active positions.
+
+The v1 schedule and other v2 mean shapes use constant matrix weights. The spatial extent
 must fit 256 elements. Linear accepts up to 1024 input/output features,
 padding to an existing 256/512/1024 matvec geometry and dispatching each row
 independently. H14 bias is a separate add, as on H13. Softmax over the last
