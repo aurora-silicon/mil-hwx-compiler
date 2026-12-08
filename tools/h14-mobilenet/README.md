@@ -39,6 +39,8 @@ python3 out/h14-ring/run_kit.py out/h14-ring \
 
 On the M2, build `run.c` against the existing MIT libane from
 [aurora-silicon/omarchy-ane](https://github.com/aurora-silicon/omarchy-ane).
+The runner accepts 28-layer `linked-ring` packages. For this path, use the packager's default native frame. Carry `linked/class-count` with each custom classifier so the runner excludes padded outputs. Legacy packages use 1,001 classes.
+
 It needs the ABI-v2 `ane_m2_init_ports`, `ane_m2_send/read`, `ane_query_caps`
 and `ane_exec` APIs plus the matching public driver headers. For example,
 with an installed libane and its headers:

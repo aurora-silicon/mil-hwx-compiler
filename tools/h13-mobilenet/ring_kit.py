@@ -93,6 +93,7 @@ def main():
     save_params(full / 'params.npz', layers, params, (3, 224, 224))
     compile_chain(milc, mil, str(full / 'src'), str(full / 'linked'),
                   'linked-ring')
+    M.write_class_count(full / 'linked', tfw[-1]['b'].size)
     refs(full, layers, params, (3, 224, 224), args.refs)
 
     subprocess.run([sys.executable, str(HERE / 'prefixes.py'), str(full),
