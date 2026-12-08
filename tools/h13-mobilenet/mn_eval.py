@@ -21,8 +21,8 @@ for i, x in enumerate(z['inputs']):
                         os.path.join(net, 'linked', p['file'])], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     dev = unpack(open(f'{tmp}/mn_out.bin', 'rb').read(), outb['nchw']).astype(np.float64)
-    logits = dev.mean(axis=(1, 2))[:1001]
     ref = z['logits_relu'][i]; tf = z['logits_tf_relu6'][i]
+    logits = dev.mean(axis=(1, 2))[:ref.size]
     top5 = set(np.argsort(-logits)[:5]); rtop5 = set(np.argsort(-ref)[:5])
     rows.append(dict(i=i, top1=int(logits.argmax()), ref_top1=int(ref.argmax()), tf_relu6_top1=int(tf.argmax()),
                      top5_overlap=len(top5 & rtop5), max_abs=float(np.abs(logits - ref).max()),

@@ -15,6 +15,8 @@ python3 tools/h13-mobilenet/mn_refs.py cases/mn 16     # test images + float64 r
 python3 tools/h13-mobilenet/prefixes.py cases/mn cases/mn-prefix   # per-layer profile
 ```
 
+The ANE classifier accepts 1–1,024 classes. Its output surface has 1,024 channels. The evaluation tools exclude padding when reporting logits and top classes. The H14 runner reads `linked/class-count` from the package. Older packages use the original 1,001 classes.
+
 Pass `--relu` only for the legacy unbounded-ReLU comparison network.
 
 On the M1 (user in the `accel` group):
