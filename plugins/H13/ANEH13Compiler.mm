@@ -4643,7 +4643,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 combined=ane::h16::linkDramChain(
                     convGeneration(),gConvLayers,chainPrograms,&layout);
             } else if (linkedRing) {
-                combined=ane::h13::linkMobileNetRing(chainPrograms,&layout);
+                combined=ane::h13::linkMobileNetRing(chainPrograms,&layout,hwx);
             } else {
                 combined=ane::h13::linkConvChain(chainPrograms,&layout,linkedL2);
             }
@@ -4715,7 +4715,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 @"scratchBytes": @(combined.scratchAllocationBytes),
                 @"layers": layers,
             } mutableCopy];
-            if (linkedRing && !gConvGeneration) {
+            if (linkedRing && !gConvGeneration && !hwx) {
                 // The ring linker can grow either external DMA surface.
                 NSMutableDictionary *input = [firstRecord[@"inputs"][0] mutableCopy];
                 NSMutableDictionary *output = [lastRecord[@"outputs"][0] mutableCopy];

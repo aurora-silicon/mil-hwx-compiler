@@ -52,7 +52,7 @@ def main():
         anec = (root / 'package' / program['file']).read_bytes()
         assert not libane_overrun.overruns(anec)
         tiles = struct.unpack_from('<32I', anec, 40)
-        assert tiles[4] == 28 and tiles[5] == 28
+        assert tiles[4] == 28 and tiles[5] == 19
         assert json.loads((root / 'package/manifest.json').read_text()) == manifest
     print('PASS native TF-SAME ReLU6 linked-ring: 28 tasks, 27 fused clips, bind-safe')
 

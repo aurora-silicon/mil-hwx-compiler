@@ -3646,7 +3646,7 @@ bool mobileRingOverlap(std::uint64_t a, std::uint64_t an,
 } // namespace
 
 Program linkMobileNetRing(const std::vector<Program> &layers,
-                          std::vector<LinkedLayer> *layout) {
+                          std::vector<LinkedLayer> *layout, bool rawHWX) {
     if (layers.empty() || layers.size() > 28)
         throw std::invalid_argument(
             "h13.linked-ring-outside-envelope: expected a MobileNet prefix of 1..28 convolutions");
@@ -3705,6 +3705,9 @@ Program linkMobileNetRing(const std::vector<Program> &layers,
 
     Program program = layers.size() == 1 ? layers.front()
                                          : linkConvChain(layers, nullptr, false);
+    // HWX consumes raw task words. ANEC binds the native ring's already
+    // assigned input 5 and output 4 without a second channel permutation.
+    if (!rawHWX) program.taskSurfaceChannels = {4, 5, 6, 7};
     auto spans = taskSpans(program);
     if (spans.size() != layers.size())
         throw std::logic_error("h13.linked-ring: task/layer count changed while linking");
@@ -3987,18 +3990,12 @@ Program linkMobileNetRing(const std::vector<Program> &layers,
         }
     }
 
-    // `encodeConvGeneric` sizes the boundary layouts from their logical
-    // NCHW strides.  The native MobileNet task forms can advertise a larger
-    // source/destination transfer window in TileDMA: the stride-2 stem, for
-    // example, keeps the external [3,224,224] descriptor but programs a
-    // 917504-byte source extent.  libane deliberately treats 0x13814/18 and
-    // 0x17810/14 as conservative BO bounds and refuses an ANEC whose tiles[]
-    // allocation is smaller.  Grow only the header allocations to cover the
-    // live boundary selectors; the NCHW layout and every device-visible task
-    // word remain unchanged.
+    // The task transfer window can exceed the logical NCHW surface.
+    // Cover each live DMA extent in whole libane tiles while retaining
+    // the logical strides for packing and unpacking.
     const auto growChannel = [&](std::uint32_t channel,
                                  std::uint64_t extent) {
-        extent = alignTile(extent);
+        if (!rawHWX) extent = alignTile(extent);
         if (program.output.index == channel)
             program.output.allocationBytes = std::max(
                 program.output.allocationBytes, extent);
