@@ -420,7 +420,8 @@ Program linkConvChain(const std::vector<Program> &layers,
 /// layer 2); every later edge is resident.  Placements and role words are
 /// derived from layer geometry and edge roles, not captured task bytes.
 Program linkMobileNetRing(const std::vector<Program> &layers,
-                          std::vector<LinkedLayer> *layout = nullptr);
+                          std::vector<LinkedLayer> *layout = nullptr,
+                          bool rawHWX = false);
 
 Program composePrograms(const std::vector<Program> &programs);
 std::vector<std::uint8_t> encodeANEC(const Program &program);
