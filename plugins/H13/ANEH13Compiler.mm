@@ -4715,6 +4715,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 @"scratchBytes": @(combined.scratchAllocationBytes),
                 @"layers": layers,
             } mutableCopy];
+            if (linkedRing && !gConvGeneration) {
+                // The ring linker can grow either external DMA surface.
+                NSMutableDictionary *input = [firstRecord[@"inputs"][0] mutableCopy];
+                NSMutableDictionary *output = [lastRecord[@"outputs"][0] mutableCopy];
+                input[@"allocationBytes"] = @(combined.inputs.front().allocationBytes);
+                output[@"allocationBytes"] = @(combined.output.allocationBytes);
+                combinedRecord[@"inputs"] = @[input];
+                combinedRecord[@"outputs"] = @[output];
+            }
             if (gConvGeneration && linkedL2) {
                 NSMutableArray *edgeStorage = [NSMutableArray arrayWithCapacity:layout.size()-1];
                 NSUInteger dramEdges = 0;

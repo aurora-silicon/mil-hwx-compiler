@@ -3998,6 +3998,7 @@ Program linkMobileNetRing(const std::vector<Program> &layers,
     // word remain unchanged.
     const auto growChannel = [&](std::uint32_t channel,
                                  std::uint64_t extent) {
+        extent = alignTile(extent);
         if (program.output.index == channel)
             program.output.allocationBytes = std::max(
                 program.output.allocationBytes, extent);
