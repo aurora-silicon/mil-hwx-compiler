@@ -483,7 +483,6 @@ struct Builder {
         need([y.type.shape isEqualToArray:keep ? @[shape[0],shape[1],@1,@1] : @[shape[0],shape[1]]],
              "spatial.mean-result-shape");
         if (packedMean && rows >= 256 && span > 1 && span <= 64) {
-            constexpr NSUInteger side = 16, lanes = side * side;
             std::vector<uint16_t> weights(64 * 64, 0);
             // Use the same fp16 reciprocal for every position. Rounding
             // downward keeps a finite constant row finite at the fp16 limit.
@@ -491,16 +490,32 @@ struct Builder {
             while (units < 1024 * span) units *= 2;
             double reciprocal = double(units / span) / units;
             std::fill_n(weights.begin(), span, half(reciprocal));
-            NSUInteger kernel = convKernel(bytes(weights), 1, false, side);
-            auto tile = [&](id inputOffset, id outputOffset, NSUInteger count) {
+            NSData *packedWeights = bytes(weights);
+            auto tile = [&](NSUInteger side, id rowOffset, id inputOffset, NSUInteger count) {
+                NSUInteger kernel = convKernel(packedWeights, 1, false, side);
                 NSMutableDictionary *input = [slice(x.name,inputOffset,count * span) mutableCopy];
                 input[@"transposeRowsOf"] = @(span);
-                return call(kernel,@[input],slice(y.name,outputOffset,count));
+                return call(kernel,@[input],slice(y.name,rowOffset,count));
             };
-            [plan addObject:loop(@"tile",rows / lanes,@[tile(affine(0,@{@"tile": @(lanes * span)}),
-                                                           affine(0,@{@"tile": @(lanes)}),lanes)])];
-            NSUInteger tail = rows % lanes;
-            if (tail) [plan addObject:tile(@((rows-tail)*span),@(rows-tail),tail)];
+            NSUInteger start = 0;
+            // Four 16x16 calls cover the same physical positions as one
+            // 32x32 call. Use the wide grid only if all four are needed.
+            constexpr NSUInteger smallSide = 16, largeSide = 32;
+            for (NSUInteger side : {largeSide, smallSide}) {
+                NSUInteger lanes = side * side;
+                NSUInteger blocks = (rows - start) / lanes;
+                if (blocks) {
+                    id output = affine(start,@{@"tile": @(lanes)});
+                    id input = affine(start * span,@{@"tile": @(lanes * span)});
+                    [plan addObject:loop(@"tile",blocks,@[tile(side,output,input,lanes)])];
+                    start += blocks * lanes;
+                }
+                NSUInteger tail = rows - start;
+                if (tail && (side == smallSide || tail > 3 * smallSide * smallSide)) {
+                    [plan addObject:tile(side,@(start),@(start * span),tail)];
+                    break;
+                }
+            }
             return;
         }
         std::vector<uint16_t> weights(256 * 256,0);

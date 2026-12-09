@@ -64,10 +64,13 @@ Upsampling accepts the CPU reference's scale and align/half-pixel forms.
 With `--schedule spatial-packed`, the compiler emits
 `mil-hwxc.spatial-package.v2`. For a mean over axes 2/3 with at least 256
 rows (batch times channels) and a spatial extent of 2 through 64 elements,
-each dispatch reduces up to 256 independent rows. Its input binding specifies
+each dispatch reduces up to 1,024 independent rows. Its input binding specifies
 `transposeRowsOf`, the number of consecutive elements per source row.
-The runner stages each row at one position of a 16 × 16 grid, with its
-elements in separate channels. Unused channels and positions are zero.
+The runner stages each row at one grid position with its elements in separate
+channels. Full groups of 1,024 use a 32 × 32 grid. A remainder of 769–1,023
+uses one more 32 × 32 grid. Shorter remainders use 16 × 16 grids. Unused
+channels and positions are zero. Packages containing a 32 × 32 grid require
+a reader that supports this geometry. Earlier draft v2 readers reject them.
 A 1 × 1 convolution returns the means in output channel zero. All positions use the
 same reciprocal rounded down to fp16. The coefficient differs from the exact
 reciprocal by less than one fp16 spacing. On H13 and H14 the physical

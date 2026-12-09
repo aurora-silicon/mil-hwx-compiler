@@ -116,7 +116,8 @@ def validate_kernel(root, k, target):
                 k['inputs'][0]['nchw'][:4] == [1, 1, 1, n] and
                 k['output']['nchw'][:4] == [1, 1, 1, n], 'matrix-geometry')
     elif kind == 'conv':
-        require(k['kernel'] in (1, 3) and k['side'] in (16, 64) and
+        pointwise32 = k['side'] == 32 and k['kernel'] == 1 and k['groups'] == 1
+        require(k['kernel'] in (1, 3) and (k['side'] in (16, 64) or pointwise32) and
                 k['groups'] in (1, 64) and (k['groups'] == 1 or k['side'] == 16), 'conv-geometry')
         require(k['inputs'][0]['nchw'][:4] == k['output']['nchw'][:4] ==
                 [1, 64, k['side'], k['side']], 'conv-layout')
@@ -192,7 +193,7 @@ def validate_plan(manifest):
                 k = kernels[node['kernel']]
                 require(isinstance(node['inputs'], list) and len(node['inputs']) == len(k['inputs']), 'dispatch-inputs')
                 packed = (manifest['schema'] == PACKED_SCHEMA and k['kind'] == 'conv' and
-                          k['kernel'] == 1 and k['side'] == 16 and k['groups'] == 1)
+                          k['kernel'] == 1 and k['side'] in (16, 32) and k['groups'] == 1)
                 sources = [binding(b,t,scope,packed=packed) for b,t in zip(node['inputs'], k['inputs'])]
                 dest = binding(node['output'],k['output'],scope,output=True)
                 if 'transposeRowsOf' in node['inputs'][0]:

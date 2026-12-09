@@ -197,12 +197,20 @@ class SpatialTests(unittest.TestCase):
     def test_packed_mean_tiles_and_contract(self):
         from spatial_package import SCHEMA, PACKED_SCHEMA, validate_plan
         for target in ('H13', 'H14'):
-            for rows, span in ((257,49), (256,27), (1024,64), (255,49), (256,65), (256,1)):
+            for rows, span in ((257,49), (256,27), (768,49), (769,49), (1000,49), (1024,64),
+                               (1025,27), (1792,49), (1793,49), (2048,49),
+                               (255,49), (256,65), (256,1)):
                 source = mil(f'{typ([1,rows,1,span])} x',
                     f'{typ([1,rows])} y=reduce_mean(x=x,axes=tensor<int32,[2]>([2,3]),keep_dims=bool(false));')
                 pkg = compile_package(self.root,source,target,f'packed{rows}-{span}{target}',schedule='spatial-packed')
                 tiled = rows >= 256 and 1 < span <= 64
-                self.assertEqual(pkg.dispatch_count, math.ceil(rows / 256) if tiled else rows)
+                full, tail = divmod(rows, 1024)
+                expected = full + (1 if tail > 768 else math.ceil(tail / 256))
+                self.assertEqual(pkg.dispatch_count, expected if tiled else rows)
+                if tiled:
+                    expected_sides = [32] * full + ([32] if tail > 768 else [16] * math.ceil(tail / 256))
+                    self.assertEqual([pkg.manifest['kernels'][i]['side'] for i, _, _ in pkg.dispatches()],
+                                     expected_sides)
                 self.assertEqual(pkg.manifest['schema'], PACKED_SCHEMA)
                 if not tiled:
                     self.assertNotIn('transposeRowsOf',next(pkg.dispatches())[1][0])
