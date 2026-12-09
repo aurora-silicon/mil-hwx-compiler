@@ -74,10 +74,10 @@ class Model:
         return mil(', '.join(f'{typ(s)} {n}' for n,s in inputs.items()),'\n'.join(self.lines),output)
 
 
-def compile_package(root,source,target='H13',label='case',expected=None):
+def compile_package(root,source,target='H13',label='case',expected=None,*,schedule='spatial'):
     path,out = root/(label+'.mil'),root/label
     path.write_text(source)
-    result = subprocess.run([str(COMPILER),'--target',target,'--schedule','spatial',
+    result = subprocess.run([str(COMPILER),'--target',target,'--schedule',schedule,
         '--mil',str(path),'--model-root',str(root),'--output',str(out)],
         capture_output=True,text=True,timeout=180)
     if expected:
@@ -193,6 +193,83 @@ class SpatialTests(unittest.TestCase):
                   'skip':((np.arange(252)%13-6)*.0625).astype('<f2').tobytes()}
         self.compare(model.source({'x':[1,3,7,9],'skip':[1,1,14,18]}),inputs,
                      atol=.004,rtol=.01,label='connected')
+
+    def test_packed_mean_tiles_and_contract(self):
+        from spatial_package import SCHEMA, PACKED_SCHEMA, validate_plan
+        for target in ('H13', 'H14'):
+            for rows, span in ((257,49), (256,27), (768,49), (769,49), (1000,49), (1024,64),
+                               (1025,27), (1792,49), (1793,49), (2048,49),
+                               (255,49), (256,65), (256,1)):
+                source = mil(f'{typ([1,rows,1,span])} x',
+                    f'{typ([1,rows])} y=reduce_mean(x=x,axes=tensor<int32,[2]>([2,3]),keep_dims=bool(false));')
+                pkg = compile_package(self.root,source,target,f'packed{rows}-{span}{target}',schedule='spatial-packed')
+                tiled = rows >= 256 and 1 < span <= 64
+                full, tail = divmod(rows, 1024)
+                expected = full + (1 if tail > 768 else math.ceil(tail / 256))
+                self.assertEqual(pkg.dispatch_count, expected if tiled else rows)
+                if tiled:
+                    expected_sides = [32] * full + ([32] if tail > 768 else [16] * math.ceil(tail / 256))
+                    self.assertEqual([pkg.manifest['kernels'][i]['side'] for i, _, _ in pkg.dispatches()],
+                                     expected_sides)
+                self.assertEqual(pkg.manifest['schema'], PACKED_SCHEMA)
+                if not tiled:
+                    self.assertNotIn('transposeRowsOf',next(pkg.dispatches())[1][0])
+                    continue
+                data = np.random.default_rng(17).normal(size=(rows,span)).astype('<f2')
+                data[0,0] = np.nan
+                data[1] = np.finfo(np.float16).max
+                data[-1] = -np.finfo(np.float16).max
+                data[2] = 0
+                data[2, :2] = [65504, -65504]
+                result = pkg.simulate({'x':data.tobytes()})['y']
+                np.testing.assert_allclose(np.frombuffer(result,'<f2'), data.astype('f').mean(axis=1),
+                                           rtol=.002, atol=.0002, equal_nan=True)
+                self.assertEqual(np.frombuffer(result,'<f2')[2], 0)
+                if rows != 257:
+                    continue
+                for change in ('old-schema','output','missing','count','output-count',0,True,65):
+                    m = copy.deepcopy(pkg.manifest)
+                    node = m['dispatchPlan'][-1]
+                    src = node['inputs'][0]
+                    if change == 'old-schema':
+                        m['schema'] = SCHEMA
+                    elif change == 'output':
+                        node['output']['transposeRowsOf'] = span
+                    elif change == 'missing':
+                        del src['paddingBits']
+                    elif change == 'output-count':
+                        node['output']['count'] = 2
+                        node['output']['offset'] = rows - 2
+                    elif change == 'count':
+                        src['count'] -= 1
+                    else:
+                        src['transposeRowsOf'] = change
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        validate_plan(m)
+
+    def test_packed_mean_scales_only_large_finite_rows(self):
+        from spatial_package import convert_tensor
+        source = mil(f'{typ([1,256,1,27])} x',
+            f'{typ([1,256])} y=reduce_mean(x=x,axes=tensor<int32,[2]>([2,3]),keep_dims=bool(false));')
+        pkg = compile_package(self.root,source,schedule='spatial-packed')
+        rows = np.zeros((256,27),dtype='<f2')
+        rows[:5] = np.array([65504,-65504,32752,.125,np.inf],dtype='<f2')[:,None]
+
+        def check_staging(kernel, payload, physical):
+            layout = dict(kernel['inputs'][0],logicalBytes=64*256*2)
+            staged = np.frombuffer(convert_tensor(layout,physical[0],False),'<f2').reshape(64,256)
+            expected = rows.copy()
+            expected[:2] *= np.float16(.5)
+            np.testing.assert_array_equal(staged[:27],expected.T)
+            self.assertFalse(staged[27:].any())
+            # A constant row returns that constant on the test primitive.
+            dense = np.zeros((64,256),dtype='<f2')
+            dense[0] = staged[0]
+            out = dict(kernel['output'],logicalBytes=dense.nbytes)
+            return convert_tensor(out,dense.tobytes(),True)
+
+        got = pkg.execute({'x':rows.tobytes()},check_staging)['y']
+        np.testing.assert_array_equal(np.frombuffer(got,'<f2'),rows[:,0])
 
     def test_mean_softmax_and_biased_linear_batch8(self):
         source = mil('tensor<fp16,[8,1024,7,7]> x',

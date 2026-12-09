@@ -130,6 +130,7 @@ template<class T> static NSDictionary *layout(const T &t) {
 
 struct Builder {
     bool h14;
+    bool packedMean;
     NSURL *root;
     ANEDiagnosticEngine *diagnostics;
     NSMutableArray *kernels = [NSMutableArray array];
@@ -140,8 +141,8 @@ struct Builder {
     NSMutableDictionary *cache = [NSMutableDictionary dictionary];
     NSMutableDictionary *scalarTensors = [NSMutableDictionary dictionary];
     NSUInteger serial = 0;
-    Builder(bool second, NSURL *model, ANEDiagnosticEngine *d)
-        : h14(second), root(model), diagnostics(d) {}
+    Builder(bool second, bool pack, NSURL *model, ANEDiagnosticEngine *d)
+        : h14(second), packedMean(pack), root(model), diagnostics(d) {}
 
     NSString *temp(NSUInteger n) {
         NSString *name = [NSString stringWithFormat:@"$spatial.%lu", (unsigned long)serial++];
@@ -481,6 +482,42 @@ struct Builder {
         BOOL keep = boolean(op.arguments[@"keep_dims"],NO);
         need([y.type.shape isEqualToArray:keep ? @[shape[0],shape[1],@1,@1] : @[shape[0],shape[1]]],
              "spatial.mean-result-shape");
+        if (packedMean && rows >= 256 && span > 1 && span <= 64) {
+            std::vector<uint16_t> weights(64 * 64, 0);
+            // Use the same fp16 reciprocal for every position. Rounding
+            // downward keeps a finite constant row finite at the fp16 limit.
+            NSUInteger units = 1024;
+            while (units < 1024 * span) units *= 2;
+            double reciprocal = double(units / span) / units;
+            std::fill_n(weights.begin(), span, half(reciprocal));
+            NSData *packedWeights = bytes(weights);
+            auto tile = [&](NSUInteger side, id rowOffset, id inputOffset, NSUInteger count) {
+                NSUInteger kernel = convKernel(packedWeights, 1, false, side);
+                NSMutableDictionary *input = [slice(x.name,inputOffset,count * span) mutableCopy];
+                input[@"transposeRowsOf"] = @(span);
+                return call(kernel,@[input],slice(y.name,rowOffset,count));
+            };
+            NSUInteger start = 0;
+            // Four 16x16 calls cover the same physical positions as one
+            // 32x32 call. Use the wide grid only if all four are needed.
+            constexpr NSUInteger smallSide = 16, largeSide = 32;
+            for (NSUInteger side : {largeSide, smallSide}) {
+                NSUInteger lanes = side * side;
+                NSUInteger blocks = (rows - start) / lanes;
+                if (blocks) {
+                    id output = affine(start,@{@"tile": @(lanes)});
+                    id input = affine(start * span,@{@"tile": @(lanes * span)});
+                    [plan addObject:loop(@"tile",blocks,@[tile(side,output,input,lanes)])];
+                    start += blocks * lanes;
+                }
+                NSUInteger tail = rows - start;
+                if (tail && (side == smallSide || tail > 3 * smallSide * smallSide)) {
+                    [plan addObject:tile(side,@(start),@(start * span),tail)];
+                    break;
+                }
+            }
+            return;
+        }
         std::vector<uint16_t> weights(256 * 256,0);
         for (NSUInteger i = 0; i < span; ++i) weights[i] = half(1. / span);
         [plan addObject:loop(@"mean",rows,@[call(matrix(bytes(weights)),
@@ -667,6 +704,14 @@ struct Builder {
                 target:(NSString *)target format:(NSString *)format
        outputDirectory:(NSURL *)directory diagnostics:(ANEDiagnosticEngine *)diagnostics
                  error:(NSError **)error {
+    return [self compileMILData:milData modelRoot:modelRoot target:target format:format
+                    packedMean:NO outputDirectory:directory diagnostics:diagnostics error:error];
+}
++ (BOOL)compileMILData:(NSData *)milData modelRoot:(NSURL *)modelRoot
+                target:(NSString *)target format:(NSString *)format
+            packedMean:(BOOL)packedMean
+       outputDirectory:(NSURL *)directory diagnostics:(ANEDiagnosticEngine *)diagnostics
+                 error:(NSError **)error {
     ANEGraphOperation *current = nil;
     @try {
         try {
@@ -680,7 +725,7 @@ struct Builder {
             if (!module || diagnostics.errorCount || ![ANEGraphVerifier verifyModule:module diagnostics:diagnostics]) return NO;
             need(module.functions.count == 1, "spatial.requires-one-function");
             ANEGraphFunction *function = module.functions[0];
-            Builder builder([target isEqualToString:@"H14"],modelRoot,diagnostics);
+            Builder builder([target isEqualToString:@"H14"],packedMean,modelRoot,diagnostics);
             for (ANEGraphValue *input in function.inputs) builder.value(input,@"input");
             for (ANEGraphOperation *op in function.operations) {
                 current = op;
@@ -704,8 +749,8 @@ struct Builder {
                 NSString *file = [NSString stringWithFormat:@"constant-%lu.fp16",(unsigned long)index++];
                 constantFiles[name] = file; files[file] = builder.constantData[name];
             }
-            NSDictionary *manifest = @{@"schema": @"mil-hwxc.spatial-package.v1", @"target": target,
-                @"artifactFormat": @"anec", @"schedule": @"spatial", @"kernels": builder.kernels,
+            NSDictionary *manifest = @{@"schema": packedMean ? @"mil-hwxc.spatial-package.v2" : @"mil-hwxc.spatial-package.v1", @"target": target,
+                @"artifactFormat": @"anec", @"schedule": packedMean ? @"spatial-packed" : @"spatial", @"kernels": builder.kernels,
                 @"dispatchPlan": builder.plan, @"tensors": builder.tensors, @"constants": constantFiles,
                 @"outputs": outputs, @"arithmetic": @"fp16-partials"};
             NSData *json = [NSJSONSerialization dataWithJSONObject:manifest
