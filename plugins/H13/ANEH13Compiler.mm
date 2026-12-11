@@ -1909,10 +1909,10 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
              [shape isEqualToArray:weight.type.shape] &&
              axisZero(constantArgument(producer, @"axis")) &&
              constantValues(constantArgument(producer, @"zero_point"), modelRoot, diagnostics,
-                            producer.range, &type, &shape, &zero) &&
+                            producer.range, &type, &shape, &zero, outputs) &&
              type == dataType && perOutputShape(shape, 1, outputs, zero.size()) &&
              constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
-                            producer.range, &type, &shape, &scale) &&
+                            producer.range, &type, &shape, &scale, outputs) &&
              (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
              perOutputShape(shape, 1, outputs, scale.size());
     } else if ([name isEqualToString:@"constexpr_blockwise_shift_scale"]) {
@@ -1923,13 +1923,13 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
               dataType == ANEElementTypeInt4 || dataType == ANEElementTypeUInt4) &&
              [shape isEqualToArray:weight.type.shape] &&
              constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
-                            producer.range, &type, &scaleShape, &scale) &&
+                            producer.range, &type, &scaleShape, &scale, count) &&
              (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
              perOutputShape(scaleShape, weight.type.shape.count, outputs, scale.size()) &&
              // The offset, when bound, has the data type and the scale's shape.
              (!bindsArgument(producer, @"offset") ||
               (constantValues(constantArgument(producer, @"offset"), modelRoot, diagnostics,
-                              producer.range, &type, &shape, &zero) &&
+                              producer.range, &type, &shape, &zero, scale.size()) &&
                type == dataType && [shape isEqualToArray:scaleShape]));
     } else if ([name isEqualToString:@"constexpr_lut_to_dense"]) {
         ok = !bindsArgument(producer, @"vector_axis") &&
@@ -1940,7 +1940,8 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
               dataType == ANEElementTypeUInt8) &&
              [shape isEqualToArray:weight.type.shape] &&
              constantValues(constantArgument(producer, @"lut"), modelRoot, diagnostics,
-                            producer.range, &type, &shape, &palette) &&
+                            producer.range, &type, &shape, &palette,
+                            std::size_t(1) << storedBits(dataType)) &&
              type == ANEElementTypeFP16 && shape.count == weight.type.shape.count + 2 &&
              palette.size() == (std::size_t(1) << storedBits(dataType)) &&
              shape[shape.count - 2].unsignedIntegerValue == palette.size() &&
