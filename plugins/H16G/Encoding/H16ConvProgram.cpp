@@ -1673,8 +1673,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
     if (layers.size()<2) throw std::invalid_argument("a DRAM chain needs two or more layers");
-    // Task IDs go into 8-bit dependency fields (bits 23:16).
-    if (layers.size()>256) throw std::invalid_argument("a DRAM chain has at most 256 tasks");
+    // Task IDs go into 8-bit dependency fields (bits 23:16), and each task's
+    // kernel-DMA word carries the next ID, so the last task's ID + 1 must fit.
+    if (layers.size()>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
     const unsigned count=static_cast<unsigned>(layers.size());
     for (unsigned i=0;i<count;++i) {
         const auto &l=layers[i];
@@ -1709,7 +1710,7 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
     }
     const unsigned physical=dramChainTaskCount(gen,layers);
-    if (physical>256) throw std::invalid_argument("a DRAM chain has at most 256 tasks");
+    if (physical>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
     const bool h17=gen==Generation::H17;
     Description out;
     out.stream=streamPrologue(gen);

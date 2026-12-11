@@ -1767,7 +1767,8 @@ static ANEGraphArgument *constantArgument(ANEGraphOperation *operation, NSString
 static BOOL constantValues(ANEGraphArgument *argument, NSURL *modelRoot,
                            ANEDiagnosticEngine *diagnostics, ANESourceRange range,
                            ANEElementType *elementOut, NSArray<NSNumber *> **shapeOut,
-                           std::vector<double> *values) {
+                           std::vector<double> *values,
+                           std::size_t maxCount = SIZE_MAX) {
     values->clear();
     if (argument.kind != ANEGraphArgumentKindCall || argument.callArguments.count != 1)
         return NO;
@@ -1795,6 +1796,9 @@ static BOOL constantValues(ANEGraphArgument *argument, NSURL *modelRoot,
         if (!size || size > (std::size_t(1) << 28) / count) return NO;
         count *= size;
     }
+    // A caller that knows the element count it needs refuses a larger
+    // tensor before its payload is loaded and expanded.
+    if (count > maxCount) return NO;
     const unsigned bits = storedBits(element);
     if (!bits) return NO;
     *elementOut = element;
@@ -1900,7 +1904,7 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
     BOOL ok = NO;
     if ([name isEqualToString:@"constexpr_affine_dequantize"]) {
         ok = constantValues(constantArgument(producer, @"quantized_data"), modelRoot, diagnostics,
-                            producer.range, &dataType, &shape, &data) &&
+                            producer.range, &dataType, &shape, &data, count) &&
              (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8) &&
              [shape isEqualToArray:weight.type.shape] &&
              axisZero(constantArgument(producer, @"axis")) &&
@@ -1914,7 +1918,7 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
     } else if ([name isEqualToString:@"constexpr_blockwise_shift_scale"]) {
         NSArray<NSNumber *> *scaleShape = nil;
         ok = constantValues(constantArgument(producer, @"data"), modelRoot, diagnostics,
-                            producer.range, &dataType, &shape, &data) &&
+                            producer.range, &dataType, &shape, &data, count) &&
              (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8 ||
               dataType == ANEElementTypeInt4 || dataType == ANEElementTypeUInt4) &&
              [shape isEqualToArray:weight.type.shape] &&
@@ -1930,7 +1934,7 @@ static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
     } else if ([name isEqualToString:@"constexpr_lut_to_dense"]) {
         ok = !bindsArgument(producer, @"vector_axis") &&
              constantValues(constantArgument(producer, @"indices"), modelRoot, diagnostics,
-                            producer.range, &dataType, &shape, &data) &&
+                            producer.range, &dataType, &shape, &data, count) &&
              (dataType == ANEElementTypeUInt1 || dataType == ANEElementTypeUInt2 ||
               dataType == ANEElementTypeUInt4 || dataType == ANEElementTypeUInt6 ||
               dataType == ANEElementTypeUInt8) &&
