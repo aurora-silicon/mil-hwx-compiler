@@ -1,6 +1,7 @@
 #include "H16ConvProgram.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -255,7 +256,12 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
     // Measured generation delta (r2): standalone depthwise C256 28->14.
     if (!h17 && dw && s.stride==2 && s.input.channels==256) r[0x3c]=0x233300;
     if (linked && !first && !last) r[0x3c] |= 0x1100;
-    if (h17 && s.kernel==3 && s.groups==1 && s.input.channels==64)
+    // wide3x3 (bit 27): the measured dense 3x3 C64 layer. Quantized weights
+    // keep it only for signed codes and palettes without zero points.
+    const bool unsignedCodes=layer.quant.enabled &&
+        (layer.quant.kind==U32(QuantFormat::UInt8) || layer.quant.kind==U32(QuantFormat::UInt4));
+    if (h17 && s.kernel==3 && s.groups==1 && s.input.channels==64 &&
+        !(layer.quant.enabled && (layer.quant.zeroPoints || unsignedCodes)))
         r[0x3c] |= 1u<<27;
     U32 ocg=0;
     if (p.ocg >= 0) ocg=U32(p.ocg);
@@ -289,9 +295,24 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
         if (last) r[0x4158]=r[0x415c]=s.output.channels*dstRow;
     }
     const bool sparseKernel = s.stride==2 && sparse;
-    if (h17 || sparseKernel) r[0x4900]=(h17 ? 0x10000082 : 0x82) | (sparseKernel ? 0x100 : 0);
-    r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
-    r[0x4910]=0x3c00;
+    if (layer.quant.enabled) {
+        // Quantized weights (vane neCfgQuant/neOpQuant): wKind, wWidth, hasZP,
+        // and the H17 flag only without zero points; integer formats clear
+        // the unscaled nibble, palettes keep 0xf; 0x490c is always written.
+        const auto &q=layer.quant;
+        r[0x4900]=(q.zeroPoints ? 0x01000000u : 0x10000000u) | U32(q.width)<<4 | q.kind;
+        r[0x4904]=0x100000 | (q.palette ? 0x3c00 : 0) | (q.perLaneScale ? 0x4000 : 0) |
+                  (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
+        r[0x490c]=U32(q.biasShift)<<16;
+        r[0x4910]=q.tensorScale | U32(q.scaleExponent)<<16;
+    } else {
+        if (h17 || sparseKernel) r[0x4900]=(h17 ? 0x10000082 : 0x82) | (sparseKernel ? 0x100 : 0);
+        r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
+        r[0x4910]=0x3c00;
+    }
+    // Fused activation table (vane neOp lut bit 17; neScale keeps the 1.0
+    // pre-scale already in 0x4910).
+    if (layer.lut) r[0x4904]=(r[0x4904]&~0x10000u) | 0x20000u;
     if (first) {
         r[0x4d00]=0x21; r[0x4d08]=0xce;
         r[0x4d10]=r[0x4d14]=0;
@@ -1632,20 +1653,106 @@ ResNet50Program encodeResNet50(
     result.scratchBytes=0x188000;
     return result;
 }
+namespace {
+Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
+Task poolChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
+Task poolMiddleTask(Generation gen, const Layer &layer, unsigned taskId, U32 sourceOffset,
+                    U32 resultOffset);
+Task classifierTask(U32 cin, U32 width, U32 first, bool bias, unsigned j, unsigned total,
+                    U32 sourceSlot, U32 sourceOffset, U32 kernelBase, bool waitPe);
+std::array<U32,16> classifierSlotBytes(U32 cin, U32 width, bool bias);
+}
+static unsigned dramChainTaskCount(Generation gen, const std::vector<Layer> &layers) {
+    unsigned n=0;
+    for (const auto &l:layers)
+        n+=l.classifier ? unsigned(classifierSliceWidths(gen,l.shape).size()) : 1u;
+    return n;
+}
 Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                               DramEdgeForm form, U32 scratchRegionBytes) {
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
     if (layers.size()<2) throw std::invalid_argument("a DRAM chain needs two or more layers");
-    for (const auto &l:layers) if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
-    const bool h17=gen==Generation::H17;
+    // Task IDs go into 8-bit dependency fields (bits 23:16), and each task's
+    // kernel-DMA word carries the next ID, so the last task's ID + 1 must fit.
+    if (layers.size()>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
     const unsigned count=static_cast<unsigned>(layers.size());
+    for (unsigned i=0;i<count;++i) {
+        const auto &l=layers[i];
+        if (l.classifier) {
+            if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly ||
+                i<2 || !layers[i-1].pool.enabled)
+                throw std::invalid_argument("a sliced classifier is only the last task of an H17 DependencyOnly chain, after a pool");
+            if (auto why=classifierRefusal(gen,l.shape); !why.empty()) throw std::invalid_argument(why);
+            U32 outH=0,outW=0;
+            const auto &pool=layers[i-1].pool;
+            if (!poolRefusal(gen,pool.op,pool.shape,&outH,&outW).empty() || outH!=1 || outW!=1 ||
+                pool.shape.channels!=l.shape.input.channels)
+                throw std::invalid_argument("a sliced classifier reads a pool result of Cin x 1 x 1");
+        } else if (l.pe.enabled) {
+            if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly)
+                throw std::invalid_argument("a PE layer is only the last task of an H17 DependencyOnly chain");
+            const auto same=[](h13::ElementwiseShape a, h13::ElementwiseShape b) {
+                return a.channels==b.channels && a.height==b.height && a.width==b.width;
+            };
+            if (!same(l.pe.shape,layers[0].shape.input) || !same(l.pe.shape,layers[i-1].shape.output))
+                throw std::invalid_argument("a PE tail must match the program input and the previous layer's result");
+        } else if (l.pool.enabled) {
+            const bool head=i+2==count && layers[i+1].classifier;
+            if (gen!=Generation::H17 || !i || (i+1!=count && !head) || form!=DramEdgeForm::DependencyOnly)
+                throw std::invalid_argument("a PE pool is only the last task of an H17 DependencyOnly chain, or the task before its classifier");
+            const auto prev=layers[i-1].shape.output;
+            if (l.pool.shape.channels!=prev.channels || l.pool.shape.height!=prev.height ||
+                l.pool.shape.width!=prev.width)
+                throw std::invalid_argument("a PE pool tail must match the previous layer's result");
+            if (auto why=poolRefusal(gen,l.pool.op,l.pool.shape); !why.empty())
+                throw std::invalid_argument(why);
+        } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
+    }
+    const unsigned physical=dramChainTaskCount(gen,layers);
+    if (physical>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
+    const bool h17=gen==Generation::H17;
     Description out;
     out.stream=streamPrologue(gen);
     U32 kernelBase=0;
     for (unsigned i=0;i<count;++i) {
         const auto s=layers[i].shape;
         const bool first=i==0,last=i+1==count;
+        // Pooled head: the pool reads the previous result and writes the
+        // other region; every classifier slice reads that region (shared
+        // endpoint) and writes its channel range of the output surface.
+        // Only the classifier expands, so the prefix keeps ID == position.
+        if (layers[i].pool.enabled && !last) {
+            Task t=poolMiddleTask(gen,layers[i],i,((i-1)%2)*scratchRegionBytes,(i%2)*scratchRegionBytes);
+            out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+            out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+            out.tasks.push_back(std::move(t));
+            continue;
+        }
+        if (layers[i].classifier) {
+            const auto widths=classifierSliceWidths(gen,s);
+            U32 firstOutput=0;
+            for (std::size_t k=0;k<widths.size();++k) {
+                Task t=classifierTask(s.input.channels,widths[k],firstOutput,s.bias,
+                                      unsigned(i+k),physical,3,((i-1)%2)*scratchRegionBytes,
+                                      kernelBase,true);
+                out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+                out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
+                out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+                for (U32 n:classifierSlotBytes(s.input.channels,widths[k],s.bias)) kernelBase+=n;
+                firstOutput+=widths[k];
+                out.tasks.push_back(std::move(t));
+            }
+            continue;
+        }
+        if (layers[i].pe.enabled || layers[i].pool.enabled) {
+            Task t=layers[i].pe.enabled ? peChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes)
+                                        : poolChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes);
+            out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+            out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+            out.tasks.push_back(std::move(t));
+            continue;
+        }
         // Each task keeps its measured standalone form (dense kernels) and
         // gains the chain's ID, header and DRAM edge fields (r2, DRAM chain).
         Task t=task(gen,layers[i],true,0,1,0,0,kernelBase,0,0);
@@ -1654,7 +1761,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                   first ? kDispatchLimitFirst : (last ? kDispatchLimitFinal :
                       (h17 ? kDispatchLimitMiddleH17 : kDispatchLimitMiddleH16G)),
                   0,0,last ? 0u : 0x1fffffffu,last ? 0x00050009u : 0x00050001u};
-        r[0x5500]=(i+1)<<16 | (last ? 0x2c0 : 0x240);
+        // Keep KernelDMA's sparse bit from task(): stride-2 coefficients stay
+        // sparse in the chain (same rule as linkMobileNetL2).
+        r[0x5500]=(i+1)<<16 | (last ? 0x2c0 : 0x240) | (r[0x5500] & 0x20);
         for (unsigned k=0;k<16;++k) r[0x5520+4*k]=i<<16 | 0x21;
         const U32 region=scratchRegionBytes;
         if (!first) {
@@ -1681,6 +1790,9 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         kernelBase+=length;
         out.tasks.push_back(std::move(t));
     }
+    // The loader maps the kernel section only up to 256 MiB.
+    if (kernelBase>0x10000000u)
+        throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
     out.kernelBytes=kernelBase;
     return out;
 }
@@ -2072,6 +2184,27 @@ std::vector<std::uint8_t> packGroupedConv(ConvShape s, const std::uint8_t *weigh
     }
     return out;
 }
+namespace {
+h13::Program standaloneConv(Generation gen, const Layer &layer,
+                            std::vector<std::uint8_t> constants) {
+    const ConvShape s=layer.shape;
+    auto d=describe(gen,{layer},true);
+    if (constants.size()!=d.kernelBytes) throw std::logic_error("packed kernel disagrees with the chunk table");
+    h13::Program p;
+    p.task=std::move(d.stream); p.constants=std::move(constants);
+    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    p.kernelRelocations=std::move(d.kernelRelocations);
+    const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
+        const std::uint64_t row=align64(2*shape.width),plane=row*shape.height;
+        const auto bytes=(plane*shape.channels+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
+    };
+    p.inputs={tensor(s.input,5)}; p.output=tensor(s.output,4);
+    p.formulaBuilt=true; p.depthwiseConv=s.groups==s.input.channels;
+    return p;
+}
+}
 h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights, std::size_t size,
                         const std::uint8_t *bias, std::size_t biasBytes, Layer *layerOut) {
     if (auto why=executableRefusal(s); !why.empty()) throw std::invalid_argument(why);
@@ -2088,21 +2221,847 @@ h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights
     } else {
         constants=h13::packConvWeights(s,weights,size,bias,biasBytes);
     }
-    auto d=describe(gen,{layer},true);
-    if (constants.size()!=d.kernelBytes) throw std::logic_error("packed kernel disagrees with the chunk table");
+    auto p=standaloneConv(gen,layer,std::move(constants));
     if (layerOut) *layerOut=layer;
+    return p;
+}
+
+// H17 quantized and palettized conv weights. The register fields (0x4900 neCfgQuant, 0x4904
+// neOpQuant, 0x490c scalarBiasExt, 0x4910 neScaleExt), the scale exponent
+// and bias-shift rules, the decode tables, and the per-NE block layout follow
+// aurora-silicon/vane 5d9e6f9 (Vane/Quant.lean, Vane/Register.lean, Vane/Conv.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+namespace {
+// IEEE binary16, round to nearest with ties to even; -0 becomes +0.
+std::uint16_t halfBits(double x) {
+    if (std::isnan(x)) return 0x7e00;
+    const std::uint16_t sign=std::signbit(x) ? 0x8000 : 0;
+    double a=std::fabs(x);
+    if (a==0) return 0;
+    if (a>=65520.0) return sign | 0x7c00;
+    int e=0;
+    std::frexp(a,&e);                    // a = m * 2^e, m in [0.5, 1)
+    const int exponent=std::max(e-1,-14); // subnormals share 2^-14
+    const double q=std::ldexp(a,10-exponent);
+    double f=std::floor(q);
+    const double r=q-f;
+    if (r>0.5 || (r==0.5 && std::fmod(f,2.0)!=0)) f+=1;
+    const auto m=static_cast<std::uint32_t>(f);
+    // m carries the hidden bit for normals; a carry into 2^11 bumps the
+    // exponent, which the plain sum below does by construction.
+    const std::uint32_t bits=m<1024 ? m : (std::uint32_t(exponent+15)<<10) + (m-1024);
+    if (bits>=0x7c00) return sign | 0x7c00;
+    const auto out=static_cast<std::uint16_t>(sign | bits);
+    return out==0x8000 ? 0 : out;
+}
+double halfValue(std::uint16_t h) {
+    const int exponent=(h>>10)&0x1f, fraction=h&0x3ff;
+    const double v=exponent ? std::ldexp(1024.0+fraction,exponent-25)
+                            : std::ldexp(double(fraction),-24);
+    return (h&0x8000) ? -v : v;
+}
+bool finiteHalf(std::uint16_t h) { return (h&0x7c00)!=0x7c00; }
+}
+std::string quantConvRefusal(Generation gen, ConvShape s) {
+    if (gen!=Generation::H17) return "quantized conv weights are encoded for H17 only";
+    if (auto why=executableRefusal(s); !why.empty()) return why;
+    if (s.kernel!=s.kernelWidth || (s.kernel!=1 && s.kernel!=3) || s.stride!=1 || s.groups!=1)
+        return "quantized conv weights cover dense 1x1 and 3x3 stride-1 layers only";
+    const Schedule *p=schedule(s);
+    const U32 lanes=s.output.channels/16;
+    const U32 cap=std::max(s.input.height,s.input.width)<=8 ? 32 : 16;
+    if (s.output.channels%16 || !lanes || (lanes&(lanes-1)) || lanes>cap ||
+        p->chunkOutputs || (p->ocg>=0 && (1u<<p->ocg)!=lanes))
+        return "quantized conv weights need Cout/16 output lanes in one chunk per NE";
+    return {};
+}
+h13::Program encodeConvQuant(Generation gen, ConvShape s, const QuantWeights &w,
+                             const std::uint8_t *bias, std::size_t biasBytes,
+                             Layer *layerOut) {
+    if (auto why=quantConvRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    const U32 cin=s.input.channels, cout=s.output.channels, lanes=cout/16;
+    const U32 taps=s.kernel*s.kernelWidth;
+    const bool palette=w.format==QuantFormat::Palette;
+    const bool wide=w.format==QuantFormat::Int8 || w.format==QuantFormat::UInt8;
+    const bool signedCodes=w.format==QuantFormat::Int8 || w.format==QuantFormat::Int4;
+    if (palette ? (w.bits!=1 && w.bits!=2 && w.bits!=4 && w.bits!=6 && w.bits!=8)
+                : w.bits!=(wide ? 8u : 4u))
+        throw std::invalid_argument("quantized conv code width does not match its format");
+    if (!w.codes || w.count!=std::size_t(cout)*cin*taps)
+        throw std::invalid_argument("quantized conv needs Cout*Cin*k*k weight codes");
+    // A code fits its width: unsigned below 2^bits; signed 4-bit as the
+    // two's complement byte of -8..7.
+    const auto fits=[&](std::uint8_t c) {
+        if (w.bits==8) return true;
+        if (signedCodes) return c<=7 || c>=248;
+        return c<(1u<<w.bits);
+    };
+    for (std::size_t i=0; i<w.count; ++i)
+        if (!fits(w.codes[i])) throw std::invalid_argument("quantized conv code out of range for its format");
+    if (palette) {
+        if (!w.scales.empty() || !w.zeroPoints.empty() || w.palette.size()!=(1u<<w.bits))
+            throw std::invalid_argument("palette conv needs 2^bits entries and no scales or zero points");
+        for (std::uint16_t h : w.palette)
+            if (!finiteHalf(h)) throw std::invalid_argument("palette entries must be finite fp16");
+    } else {
+        if (!w.palette.empty())
+            throw std::invalid_argument("integer quantized conv takes no palette");
+        if (w.scales.size()!=1 && w.scales.size()!=cout)
+            throw std::invalid_argument("quantized conv needs one scale or one per output channel");
+        for (double scale : w.scales)
+            if (!std::isfinite(scale) || scale<=0)
+                throw std::invalid_argument("quantized conv scales must be finite and positive");
+        if (!w.zeroPoints.empty() && w.zeroPoints.size()!=cout)
+            throw std::invalid_argument("quantized conv needs one zero point per output channel");
+        for (std::uint8_t z : w.zeroPoints)
+            if (!fits(z)) throw std::invalid_argument("quantized conv zero point out of range for its format");
+    }
+    if (s.bias!=(bias!=nullptr) || (bias && biasBytes!=std::size_t(cout)*2))
+        throw std::invalid_argument("quantized conv bias must hold one fp16 value per output channel");
+    Layer layer{s,false};
+    auto &q=layer.quant;
+    q.enabled=true;
+    q.kind=std::uint8_t(w.format);
+    q.width=std::uint8_t(w.bits);
+    q.palette=palette;
+    q.zeroPoints=!w.zeroPoints.empty();
+    q.perLaneScale=w.scales.size()>1;
+    std::vector<std::uint16_t> stored;
+    std::vector<double> effective;
+    if (palette) {
+        q.tensorScale=0x3c00;
+    } else {
+        // pexp: the smallest e in 0..30 with minScale * 2^e >= 2^-16.
+        const double minScale=*std::min_element(w.scales.begin(),w.scales.end());
+        U32 pexp=30;
+        for (U32 e=0; e<=30; ++e)
+            if (std::ldexp(minScale,int(e))>=std::ldexp(1.0,-16)) { pexp=e; break; }
+        stored.resize(cout);
+        effective.resize(cout);
+        for (U32 o=0; o<cout; ++o) {
+            const double raw=w.scales.size()==1 ? w.scales[0] : w.scales[o];
+            const std::uint16_t h=halfBits(std::ldexp(raw,int(pexp)));
+            if (!h || !finiteHalf(h) || (h&0x8000))
+                throw std::invalid_argument("quantized conv scale does not fit a positive finite fp16 after the scale exponent");
+            stored[o]=h;
+            effective[o]=std::ldexp(halfValue(h),-int(pexp));
+        }
+        q.scaleExponent=std::uint16_t(pexp);
+        q.tensorScale=q.perLaneScale ? 0 : stored[0];
+    }
+    // Integer formats: the kernel bias row holds bias/scale, shifted right by
+    // biasShift, the smallest s in 0..15 with max |bias/scale| / 2^s < 32768.
+    // Palettes keep the fp16 bias as it is.
+    std::vector<std::uint16_t> folded;
+    if (bias) {
+        folded.resize(cout);
+        std::vector<double> values(cout);
+        double maxRatio=0;
+        for (U32 o=0; o<cout; ++o) {
+            const std::uint16_t h=std::uint16_t(bias[2*o] | bias[2*o+1]<<8);
+            if (!finiteHalf(h)) throw std::invalid_argument("quantized conv bias must be finite fp16");
+            folded[o]=h;
+            values[o]=halfValue(h);
+            if (!palette) maxRatio=std::max(maxRatio,std::fabs(values[o]/effective[o]));
+        }
+        if (!palette) {
+            U32 shift=15;
+            for (U32 n=0; n<=15; ++n)
+                if (std::ldexp(maxRatio,-int(n))<32768.0) { shift=n; break; }
+            q.biasShift=std::uint16_t(shift);
+            for (U32 o=0; o<cout; ++o) {
+                folded[o]=halfBits(std::ldexp(values[o]/effective[o],-int(shift)));
+                if (!finiteHalf(folded[o]))
+                    throw std::invalid_argument("quantized conv folded bias overflows fp16");
+            }
+        }
+    }
+    // Chunk of NE i, outputs [i*lanes, (i+1)*lanes): the decode table (4-bit)
+    // or palette, padded to 64 bytes; then [scale row][folded bias row]
+    // [zero-point row][codes by input channel, then tap, lane fastest, packed
+    // LSB first at the code width], padded to 64 bytes.
+    std::vector<std::uint8_t> table;
+    if (w.format==QuantFormat::Int4) table={0,1,2,3,4,5,6,7,248,249,250,251,252,253,254,255};
+    if (w.format==QuantFormat::UInt4) for (unsigned v=0; v<16; ++v) table.push_back(std::uint8_t(v));
+    if (palette) for (std::uint16_t h : w.palette) { table.push_back(std::uint8_t(h)); table.push_back(std::uint8_t(h>>8)); }
+    table.resize(align64(U32(table.size())),0);
+    const std::size_t codeBits=std::size_t(cin)*taps*lanes*w.bits;
+    const U32 chunk=align64(U32(table.size()) + (q.perLaneScale ? 2*lanes : 0) + (bias ? 2*lanes : 0) +
+                            (q.zeroPoints ? lanes : 0) + U32((codeBits+7)/8));
+    if (chunk>0x10000) throw std::invalid_argument("quantized conv kernel chunk exceeds 64 KiB");
+    std::vector<std::uint8_t> constants(16*std::size_t(chunk),0);
+    for (U32 i=0; i<16; ++i) {
+        std::size_t at=std::size_t(i)*chunk;
+        const U32 first=i*lanes;
+        std::copy(table.begin(),table.end(),constants.begin()+std::ptrdiff_t(at));
+        at+=table.size();
+        const auto put=[&](std::uint16_t h) { constants[at++]=std::uint8_t(h); constants[at++]=std::uint8_t(h>>8); };
+        if (q.perLaneScale) for (U32 k=0; k<lanes; ++k) put(stored[first+k]);
+        if (bias) for (U32 k=0; k<lanes; ++k) put(folded[first+k]);
+        if (q.zeroPoints) for (U32 k=0; k<lanes; ++k) constants[at++]=w.zeroPoints[first+k];
+        std::size_t bit=0;
+        for (U32 c=0; c<cin; ++c)
+            for (U32 t=0; t<taps; ++t)
+                for (U32 k=0; k<lanes; ++k) {
+                    const U32 code=w.codes[(std::size_t(first+k)*cin+c)*taps+t] & ((1u<<w.bits)-1);
+                    for (unsigned b=0; b<w.bits; ++b, ++bit)
+                        if (code>>b & 1) constants[at+bit/8]|=std::uint8_t(1u<<(bit%8));
+                }
+    }
+    layer.kernelChunks.fill(chunk);
+    auto p=standaloneConv(gen,layer,std::move(constants));
+    if (layerOut) *layerOut=layer;
+    return p;
+}
+// Fused clip activation. Table layout (64 fp16 words: lo, hi, outLo, outHi,
+// 33 samples, left slope and intercept, right slope and intercept, k 0x40,
+// mode 0x0001, 21 zero words) and the neOp lut bit follow aurora-silicon/vane
+// 5d9e6f9 (Vane/Lut.lean buildLutTable .clip/.relu6, Vane/Conv.lean
+// packConvKernelChunks and lowerConvTask):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi) {
+    if (lo==0x8000) lo=0;
+    if (hi==0x8000) hi=0;
+    if (!finiteHalf(lo) || !finiteHalf(hi) || halfValue(lo)>halfValue(hi))
+        throw std::invalid_argument("fused clip needs finite fp16 bounds with lo <= hi");
+    // The flat sample value: clip(0).
+    const std::uint16_t f0=halfValue(lo)>0 ? lo : halfValue(hi)<0 ? hi : 0;
+    std::array<std::uint16_t,64> words{};
+    words[0]=lo; words[1]=hi; words[2]=lo; words[3]=hi;
+    for (unsigned i=0; i<33; ++i) words[4+i]=f0;
+    words[37]=0x3c00; words[38]=0; words[39]=0x3c00; words[40]=0;
+    words[41]=0x40; words[42]=0x0001;
+    std::array<std::uint8_t,128> out{};
+    for (unsigned i=0; i<64; ++i) { out[2*i]=std::uint8_t(words[i]); out[2*i+1]=std::uint8_t(words[i]>>8); }
+    return out;
+}
+h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
+                         std::uint16_t lo, std::uint16_t hi) {
+    if (gen!=Generation::H17) throw std::invalid_argument("fused clip is encoded for H17 only");
+    if (layer.quant.enabled) throw std::invalid_argument("fused clip needs fp16 conv weights");
+    if (layer.relu || layer.lut) throw std::invalid_argument("conv already has a fused activation");
+    const auto table=clipLutTable(lo,hi);
+    auto sizes=layer.kernelChunks[0] ? layer.kernelChunks : chunks(layer.shape,true);
+    std::size_t total=0;
+    for (U32 n : sizes) total+=n;
+    if (total!=p.constants.size()) throw std::logic_error("conv kernel disagrees with its chunk table");
+    std::vector<std::uint8_t> constants;
+    constants.reserve(total+16*table.size());
+    std::size_t at=0;
+    for (U32 &n : sizes) {
+        const std::size_t old=n;
+        if (n) {
+            constants.insert(constants.end(),table.begin(),table.end());
+            n+=U32(table.size());
+            if (n>0x10000) throw std::invalid_argument("conv kernel chunk with the clip table exceeds 64 KiB");
+        }
+        constants.insert(constants.end(),p.constants.begin()+std::ptrdiff_t(at),
+                         p.constants.begin()+std::ptrdiff_t(at+old));
+        at+=old;
+    }
+    layer.kernelChunks=sizes;
+    layer.lut=true;
+    return standaloneConv(gen,layer,std::move(constants));
+}
+
+// H17 two-source Planar Engine elementwise task. The register addresses, the
+// PE common, tile and op words, the L2 staging and DMA geometry, the 2 MiB
+// L2 bound and the dependency words follow aurora-silicon/vane 5d9e6f9
+// (Vane/Pe.lean, Vane/Register.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+// The tile width, the L2 row padding, the source 2 base bump, the default
+// words left out and the record order follow the decoded H17 add templates
+// (plugins/H17/H17ElementwiseTemplates.inc), which this formula reproduces.
+namespace {
+U32 ceilLog2(U32 n) { U32 k=0; while ((std::uint64_t(1)<<k)<n) ++k; return k; }
+// 64-bit so a large shape cannot wrap below the 2 MiB L2 check; the
+// refusal keeps every register value well inside 32 bits.
+struct PeGeometry {
+    std::uint64_t k=0, m=0, tile=0, row=0, rowBytes=0, rowStride=0, source2=0,
+        result=0, dmaRow=0, dmaPlane=0, l2Bytes=0;
+};
+PeGeometry peGeometry(h13::ElementwiseShape s) {
+    PeGeometry g;
+    using U64=std::uint64_t;
+    g.k=std::max<U32>(4,ceilLog2(s.width));
+    g.tile=s.height;
+    g.m=std::min<U64>(8-std::min<U64>(g.k,8),ceilLog2(s.height));
+    const U64 strip=std::max<U64>(U64(1)<<std::min<U64>(g.k,8),32);
+    g.row=2*std::min<U64>((U64(s.width)+7)&~U64(7),strip);
+    g.rowBytes=U64(s.channels)*g.row;
+    // Rows of all channels that are a multiple of 1 KiB step 32 bytes
+    // further, of 512 bytes 16 bytes further; no step is below 32 bytes.
+    const U64 pad=g.rowBytes%0x400==0 ? 0x20 : (g.rowBytes%0x200==0 ? 0x10 : 0);
+    g.rowStride=std::max<U64>(g.rowBytes+pad,0x20);
+    g.source2=g.tile*g.rowStride;
+    if (g.source2%0x400<0x40) g.source2=(g.source2&~U64(0x3ff))+0x40;
+    g.result=g.source2+g.tile*g.rowStride;
+    g.dmaRow=(2*U64(s.width)+63)&~U64(63);
+    g.dmaPlane=s.height*g.dmaRow;
+    // Direct result ring: max(2 KiB, min(C, 4) rows of the tile), 64-aligned.
+    const U64 ring=std::max<U64>(2048,std::min<U64>(s.channels,4)*g.row*g.tile);
+    g.l2Bytes=g.result+((ring+63)&~U64(63));
+    return g;
+}
+void pePack(Task &t, U32 source1Flags=0x23000000, U32 source2Flags=0x23800000,
+            U32 resultFlags=0x24000000, bool source2Twice=true) {
+    t.bytes.clear();
+    for (U32 h : t.header) word(t.bytes,h);
+    const auto put=[&t](std::initializer_list<U32> list, U32 flags=0) {
+        std::vector<U32> addresses;
+        for (U32 a : list) if (t.registers.count(a)) addresses.push_back(a);
+        record(t,addresses,flags);
+    };
+    put({0x5500}); put({0x0004,0x0008,0x000c});
+    put({0x0014,0x0018,0x001c,0x0034,0x003c,0x0044,0x0048,0x004c});
+    put({0x4d08,0x4d0c,0x4d18,0x4d1c,0x4d30,0x4d34}); put({0x4d68,0x4d6c});
+    put({0x4104,0x4108});
+    put({0x4114,0x4118,0x411c,0x4120,0x4124,0x4128,0x412c,0x4130,0x4134,0x4148,0x414c});
+    put({0x4500}); put({0x5110,0x5114,0x5138});
+    put({0x5900,0x5904,0x5908,0x5918,0x5928,0x592c});
+    // BAR slots follow the HWX binding order x, y, result (6, 7, 8);
+    // Apple's own objects bind the result before y.
+    put({0x4d10,0x4d14},source1Flags);
+    // Apple's standalone stream carries the source 2 base record twice.
+    put({0x4d28,0x4d2c},source2Flags);
+    if (source2Twice) put({0x4d28,0x4d2c},source2Flags);
+    put({0x5108,0x510c},resultFlags);
+    put({0x4d00},0x22000000); put({0x4d04},0x22000000); put({0x5100},0x22000000);
+    if (t.bytes.size()/4 > 0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
+    store(t.bytes,0,t.header[0]);
+}
+}
+std::string peBinaryRefusal(Generation gen, h13::ElementwiseShape s) {
+    if (gen!=Generation::H17) return "two-source PE tasks are encoded for H17 only";
+    if (!s.channels || !s.height || !s.width || s.channels>0xffff || s.height>0xffff)
+        return "PE tensor dimensions must be 1..65535";
+    if (s.width>256) return "PE elementwise covers widths up to 256 (one strip)";
+    if (peGeometry(s).l2Bytes>0x200000) return "PE elementwise full-height staging exceeds the 2 MiB L2";
+    return {};
+}
+Task peBinaryTask(Generation gen, PeBinaryOp op, h13::ElementwiseShape s, unsigned taskId) {
+    if (auto why=peBinaryRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    if (taskId>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
+    const auto g=peGeometry(s);
+    Task t;
+    t.header={taskId,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    auto &r=t.registers;
+    r[0x5500]=0x80;
+    r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
+    r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
+    r[0x0034]=U32(g.tile); r[0x003c]=0x30; r[0x0044]=U32(g.m<<4 | g.k); r[0x004c]=0;
+    r[0x4d08]=0xce; r[0x4d0c]=0xce;
+    // A single row or channel leaves that DMA stride at its default.
+    const U32 dmaRow=U32(g.dmaRow),dmaPlane=U32(g.dmaPlane);
+    if (s.height>1) { r[0x4d18]=dmaRow; r[0x4d30]=dmaRow; r[0x5110]=dmaRow; }
+    if (s.channels>1) { r[0x4d1c]=dmaPlane; r[0x4d34]=dmaPlane; r[0x5114]=dmaPlane; }
+    r[0x4d68]=0x1002031; r[0x4d6c]=0x1002031; r[0x5138]=0x1302031;
+    r[0x4104]=0x500172; r[0x4108]=0x500172;
+    const U32 row=U32(g.row),rowStride=U32(g.rowStride),rowBytes=U32(g.rowBytes);
+    r[0x4114]=row; r[0x4118]=rowStride; r[0x411c]=rowBytes; r[0x4120]=rowBytes;
+    r[0x4124]=U32(g.source2);
+    r[0x4128]=row; r[0x412c]=rowStride; r[0x4130]=rowBytes; r[0x4134]=rowBytes;
+    r[0x4148]=0x50017a; r[0x414c]=U32(g.result);
+    r[0x4500]=U32(op);
+    r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    r[0x4d10]=0; r[0x4d14]=0; r[0x4d28]=0; r[0x4d2c]=0; r[0x5108]=0; r[0x510c]=0;
+    r[0x4d00]=taskId<<16 | 0x21; r[0x4d04]=taskId<<16 | 0x21;
+    r[0x5100]=0x1000000 | taskId<<16 | 0x21;
+    pePack(t);
+    return t;
+}
+namespace {
+// Last task of a linked DRAM chain (a residual skip): one source is the
+// previous layer's result in scratch (BAR 3), the other the program input
+// (BAR 6, the slot of task 0's source), the result the program output
+// (BAR 7). The rules follow aurora-silicon/vane 5d9e6f9 Vane/Graph.lean
+// (MIT License, Copyright (c) 2026 Bartosz Nitka): the scratch source has
+// depKind 2 and the consumer's task ID, the source 2 base record is written
+// once, a last-only header, and 0x5908 carries the task ID. The standalone
+// port configs stay unless continuationSync asks for vane's later-task form
+// (both sources wait for the NE, which vane sets for an L2 stage overlap).
+Task peChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) {
+    Task t=peBinaryTask(gen,l.pe.op,l.pe.shape,i);
+    auto &r=t.registers;
+    t.header={i,0,0x04000000,0,kDispatchLimitFinal,0,0,0,9};
+    const U32 scratchDependency=0x20000000u | i<<16 | 0x21;
+    if (l.pe.skipFirst) { r[0x4d04]=scratchDependency; r[0x4d28]=scratchOffset; }
+    else { r[0x4d00]=scratchDependency; r[0x4d10]=scratchOffset; }
+    r[0x5908]=i<<16 | 0xe0;
+    if (l.pe.continuationSync) { r[0x4104]=0x162; r[0x4108]=0x162; r[0x4148]=0x14a; }
+    t.sourceSlotFlags=l.pe.skipFirst ? 0x23000000u : 0x21800000u;
+    t.resultSlotFlags=0x23800000u;
+    pePack(t,t.sourceSlotFlags,l.pe.skipFirst ? 0x21800000u : 0x23000000u,t.resultSlotFlags,false);
+    return t;
+}
+}
+h13::Program encodePeBinary(Generation gen, PeBinaryOp op, h13::ElementwiseShape s) {
+    Task t=peBinaryTask(gen,op,s,0);
     h13::Program p;
-    p.task=std::move(d.stream); p.constants=std::move(constants);
+    p.task=streamPrologue(gen);
+    p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
     p.firstTaskBytes=p.task.size(); p.taskCount=1;
     p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
-    p.kernelRelocations=std::move(d.kernelRelocations);
     const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
         const std::uint64_t row=align64(2*shape.width),plane=row*shape.height;
         const auto bytes=(plane*shape.channels+0x3fff)&~std::uint64_t(0x3fff);
         return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
     };
-    p.inputs={tensor(s.input,5)}; p.output=tensor(s.output,4);
-    p.formulaBuilt=true; p.depthwiseConv=s.groups==s.input.channels;
+    p.inputs={tensor(s,5),tensor(s,6)}; p.output=tensor(s,4);
+    p.formulaBuilt=true;
+    return p;
+}
+namespace {
+// PE pooling. The rules follow aurora-silicon/vane 5d9e6f9 Vane/Pool.lean
+// (MIT License, Copyright (c) 2026 Bartosz Nitka): window pooling
+// (poolAxisGeom, choosePePoolTiling, buildPePoolTaskMulti) and the H,W
+// reduction (choosePeReduceTiling, buildPeReduceTaskMulti), standalone
+// task 0 with the input and output as DMA surfaces and an empty L2.
+using U64=std::uint64_t;
+U64 alignUp(U64 n, U64 a) { return (n+a-1)/a*a; }
+U64 ceilDiv(U64 n, U64 d) { return (n+d-1)/d; }
+U64 sub0(U64 a, U64 b) { return a>b ? a-b : 0; }
+struct PoolAxis { U64 in=0,k=0,s=0,out=0,before=0,after=0,used=0,sEff=0; };
+std::string poolAxis(U64 in, U64 k, U64 s, U64 before, U64 after, bool height, PoolAxis &a) {
+    const std::string n=height ? "H" : "W";
+    if (!in || in>0xffff) return "pool "+n+" extent must be 1..65535";
+    if (!k) return "pool "+n+" kernel must be at least 1";
+    if (s!=1 && s!=2) return "pool "+n+" stride must be 1 or 2";
+    if (before>(height ? 63u : 31u)) return "pool "+n+" leading pad exceeds the hardware field";
+    if (before>=k || after>=k) return "pool "+n+" padding must be smaller than the kernel";
+    if (in+before+after<k) return "pool "+n+" window is larger than the padded input";
+    a={in,k,s,(in+before+after-k)/s+1,before,after,0,s};
+    if ((a.out-1)*s>=in+before) return "pool "+n+" last window covers no input pixel";
+    if (a.out>0xffff) return "pool "+n+" output extent exceeds 65535";
+    a.used=std::min(in,sub0((a.out-1)*s+k,before));
+    if (a.out==1 && k==in && in>1 && in+before+after<=s) a.sEff=1;
+    return {};
+}
+// Input rows buffered for the largest output row tile of height th.
+U64 poolTileRows(const PoolAxis &h, U64 th) {
+    U64 rows=0;
+    for (U64 o0=0; o0<h.out; o0+=th) {
+        const U64 o1=std::min(h.out,o0+th);
+        const U64 lo=sub0(o0*h.sEff,h.before);
+        const U64 hi=std::min(h.used,sub0((o1-1)*h.sEff+std::max(h.k,h.sEff),h.before));
+        rows=std::max(rows,sub0(hi,lo));
+    }
+    return rows;
+}
+// L2 source pixels per channel row of one strip.
+U64 poolStripPx(const PoolAxis &w, U64 strip) {
+    const U64 r=alignUp(w.used,8);
+    if (w.out<=strip) return r;
+    const U64 tin=strip*w.sEff, left=w.before>0 ? 8 : 0;
+    const U64 l=std::max<U64>(24,std::min<U64>(32,sub0(r,2*tin)));
+    const U64 right=sub0(w.k,w.before)>w.sEff ? std::max(l,sub0(32,left)) : 0;
+    return std::min(r,tin+left+right);
+}
+struct PoolPlan { U64 k=0,tile=0,source=0,result=0; bool direct=true; };
+// Source at L2 offset 0, result right after it; both within 2 MiB.
+// tryTile(th) gives {source bytes, result bytes}; tiles go full height
+// first, then a binary search for the largest fit. Fewest strips win, then
+// direct, then the largest strip area, then the narrower strip.
+template <class Sizes>
+bool choosePoolPlan(U64 height, U64 alignedWidth, bool window, const Sizes &sizes, PoolPlan &best) {
+    bool found=false; U64 bestStrips=0,bestArea=0,bestStrip=0;
+    for (U64 k=9; k>=5; --k) {
+        const U64 strip=U64(1)<<k;
+        const auto fits=[&](U64 th) {
+            const auto [source,result]=sizes(k,th);
+            const U64 s=alignUp(source,64), r=alignUp(result,64);
+            return s+r<=0x200000;
+        };
+        U64 tile=0;
+        if (fits(height)) tile=height;
+        else for (U64 lo=1,hi=height-1; height>1 && lo<=hi;) {
+            const U64 mid=(lo+hi)/2;
+            if (fits(mid)) { tile=mid; lo=mid+1; } else { if (!mid) break; hi=mid-1; }
+        }
+        if (!tile) continue;
+        // H17 has poolMultiStripMinW 32, so every window strip is direct.
+        const bool direct=true;
+        const U64 strips=ceilDiv(alignedWidth,strip)*ceilDiv(height,tile), area=strip*tile;
+        bool better=!found;
+        if (found) {
+            if (strips!=bestStrips) better=strips<bestStrips;
+            else if (window && direct!=best.direct) better=direct;
+            else if (area!=bestArea) better=area>bestArea;
+            else better=strip<bestStrip;
+        }
+        if (better) {
+            const auto [source,result]=sizes(k,tile);
+            best={k,tile,alignUp(source,64),alignUp(result,64),direct};
+            bestStrips=strips; bestArea=area; bestStrip=strip; found=true;
+        }
+    }
+    return found;
+}
+struct PoolPlanFull {
+    bool reduce=false; PoolAxis h,w; PoolPlan plan; U64 row=0,rowBytes=0;
+};
+std::string poolPlanFor(Generation gen, PoolOp op, const PoolShape &s, PoolPlanFull &f) {
+    if (gen!=Generation::H17) return "PE pooling is encoded for H17 only";
+    if (!s.channels || s.channels>0xffff) return "pool channels must be 1..65535";
+    if (op==PoolOp::Mean) {
+        if (auto why=poolAxis(s.height,s.height,1,0,0,true,f.h); !why.empty()) return why;
+        if (auto why=poolAxis(s.width,s.width,1,0,0,false,f.w); !why.empty()) return why;
+        f.reduce=true;
+    } else {
+        if (auto why=poolAxis(s.height,s.kernelH,s.strideH,s.padTop,s.padBottom,true,f.h); !why.empty()) return why;
+        if (auto why=poolAxis(s.width,s.kernelW,s.strideW,s.padLeft,s.padRight,false,f.w); !why.empty()) return why;
+        const bool small=s.kernelH<=5 && s.kernelW<=5;
+        const bool global=s.kernelH==s.height && s.kernelW==s.width && f.h.out==1 && f.w.out==1 &&
+            !s.padTop && !s.padBottom && !s.padLeft && !s.padRight;
+        if (!small && !global)
+            return "PE pooling covers windows up to 5x5 and unpadded global pools";
+        f.reduce=!small;
+    }
+    const U64 c=s.channels;
+    // Every surface fits 256 MiB, both together 512 MiB.
+    const U64 in=alignUp(c*s.height*alignUp(2*U64(s.width),64),0x4000);
+    const U64 out=f.reduce ? alignUp(c*64,0x4000)
+                           : alignUp(c*f.h.out*alignUp(2*f.w.out,64),0x4000);
+    if (in>(U64(256)<<20) || out>(U64(256)<<20) || in+out>(U64(512)<<20))
+        return "pool surfaces exceed the 256 MiB surface or 512 MiB program limit";
+    bool ok;
+    if (f.reduce) {
+        const U64 wAligned=alignUp(s.width,8);
+        ok=choosePoolPlan(s.height,wAligned,false,[&](U64 k, U64 th) {
+            const U64 row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<k,32));
+            return std::pair<U64,U64>{th*c*row,2048};
+        },f.plan);
+        if (ok) f.row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<f.plan.k,32));
+    } else {
+        const U64 owAligned=alignUp(f.w.out,8);
+        ok=choosePoolPlan(f.h.out,owAligned,true,[&](U64 k, U64 th) {
+            const U64 strip=U64(1)<<k, row=2*poolStripPx(f.w,strip);
+            const U64 drow=2*std::min<U64>(owAligned,std::max<U64>(strip,32));
+            const U64 ring=std::max<U64>(2048,std::min(c*drow*th,4*drow*th));
+            return std::pair<U64,U64>{poolTileRows(f.h,th)*c*row,ring};
+        },f.plan);
+        if (ok) f.row=2*poolStripPx(f.w,U64(1)<<f.plan.k);
+    }
+    if (!ok) return "no PE pool tiling fits the 2 MiB L2";
+    f.rowBytes=c*f.row;
+    return {};
+}
+U32 floatBits(float v) { U32 b; std::memcpy(&b,&v,4); return b; }
+}
+std::string poolRefusal(Generation gen, PoolOp op, const PoolShape &s, U32 *outH, U32 *outW) {
+    PoolPlanFull f;
+    auto why=poolPlanFor(gen,op,s,f);
+    if (why.empty()) {
+        if (outH) *outH=f.reduce ? 1 : U32(f.h.out);
+        if (outW) *outW=f.reduce ? 1 : U32(f.w.out);
+    }
+    return why;
+}
+namespace {
+// Header, then every register present so far as plain writes in address
+// order, grouped like vane's packPlainWrites (vane 5d9e6f9, MIT License,
+// Copyright (c) 2026 Bartosz Nitka): a run of up to 64 words, or a 17-word
+// scatter when it takes more. The caller appends the BAR records.
+void packPlainGreedy(Task &t) {
+    t.bytes.clear();
+    for (U32 h : t.header) word(t.bytes,h);
+    std::vector<U32> plain;
+    for (const auto &[a,v] : t.registers) plain.push_back(a);
+    for (std::size_t i=0; i<plain.size();) {
+        const U32 base=plain[i]/4;
+        std::size_t run=1, scatter=1;
+        while (i+run<plain.size() && run<64 && plain[i+run]/4==base+run) ++run;
+        while (i+scatter<plain.size() && plain[i+scatter]/4<=base+16) ++scatter;
+        const std::size_t n=scatter>run ? scatter : run;
+        record(t,std::vector<U32>(plain.begin()+i,plain.begin()+i+n));
+        i+=n;
+    }
+}
+// One PE pool task. Standalone: task 0, input slot 6, output slot 7. As the
+// last task i of a linked DRAM chain (vane 5d9e6f9 Pool.lean/Graph.lean,
+// MIT License, Copyright (c) 2026 Bartosz Nitka): the source is the previous
+// result in scratch (slot 3) with depKind 2 and the task ID, a last-only
+// header, and 0x5908 carries the ID. The standalone port configs stay unless
+// continuationSync asks for vane's later-task form (src1 waits for the NE;
+// no source 2 config). A middle pool (a pooled head that a classifier reads,
+// vane Graph.lean) always takes the later-task ports, a middle header, a
+// scratch result at resultOffset with dependency low byte 0xe1, and neither
+// the kernel-DMA word nor the output stage.
+Task poolTask(Generation gen, PoolOp op, const PoolShape &s, bool chained, unsigned i,
+              U32 scratchOffset, bool continuationSync, bool middle=false,
+              U32 resultOffset=0) {
+    if (middle && !chained) throw std::logic_error("a middle pool is a chained task");
+    if (i>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
+    PoolPlanFull f;
+    if (auto why=poolPlanFor(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
+    const U32 c=s.channels, k=U32(f.plan.k), tile=U32(f.plan.tile);
+    const U32 m=std::min<U32>(9-k,ceilLog2(tile));
+    const U32 row=U32(f.row), u=U32(f.rowBytes);
+    const U32 dmaRow=U32(alignUp(2*U64(s.width),64));
+    Task t;
+    t.header=middle ? std::array<U32,9>{i,0,0,0,kDispatchLimitMiddleH17,0,0,0,1}
+           : chained ? std::array<U32,9>{i,0,0x04000000,0,kDispatchLimitFinal,0,0,0,9}
+                     : std::array<U32,9>{0,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    auto &r=t.registers;
+    const bool max=op==PoolOp::Max;
+    r[0x0024]=1; r[0x0034]=tile; r[0x0044]=m<<4 | k; r[0x004c]=0;
+    if (chained && (continuationSync || middle)) { r[0x4104]=0x162; r[0x4148]=0x14a; }
+    else { r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a; }
+    if (max) r[0x4100]=4;
+    r[0x4110]=0; r[0x4114]=row; r[0x4118]=u; r[0x411c]=u; r[0x4120]=u;
+    r[0x414c]=U32(f.plan.source);
+    r[0x4d08]=0xce; r[0x4d68]=0x1002031; r[0x5138]=0x1302031;
+    if (!middle) {
+        r[0x5500]=0x80;
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=(chained ? i<<16 : 0) | 0xe0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    }
+    U32 outH=1,outW=1;
+    if (f.reduce) {
+        r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=c; r[0x0010]=1;
+        r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=c; r[0x0020]=1;
+        r[0x003c]=0x50;
+        r[0x4500]=max ? 2 : 0;
+        if (!max) r[0x4514]=floatBits(float(1.0/double(U64(s.height)*s.width)));
+        if (s.height>1) r[0x4d18]=dmaRow;
+        if (c>1) { r[0x4d1c]=s.height*dmaRow; r[0x5114]=64; }
+    } else {
+        outH=U32(f.h.out); outW=U32(f.w.out);
+        r[0x0004]=U32(f.w.used); r[0x0008]=U32(f.h.used); r[0x000c]=c;
+        r[0x0014]=outW; r[0x0018]=outH; r[0x001c]=c;
+        r[0x0028]=s.kernelW | s.kernelH<<6 | U32(f.w.sEff)<<13 | U32(f.h.sEff)<<15 |
+            U32(f.w.before)<<17 | U32(f.h.before)<<22 | 0x50000000u;
+        r[0x003c]=0x10;
+        r[0x4500]=max ? 2 : (s.excludePad ? 0 : 1);
+        r[0x4d18]=dmaRow; r[0x4d1c]=s.height*dmaRow;
+        const U32 outRow=U32(alignUp(2*U64(outW),64));
+        r[0x5110]=outRow; r[0x5114]=outH*outRow;
+    }
+    packPlainGreedy(t);
+    // Input base (slot 6, or scratch slot 3 in a chain), its dependency,
+    // output base (slot 7), its dependency.
+    const U32 id=chained ? i<<16 : 0;
+    r[0x4d10]=chained ? scratchOffset : 0; r[0x4d14]=0;
+    r[0x4d00]=(chained ? 0x20000000u : 0u) | id | 0x21;
+    r[0x5108]=middle ? resultOffset : 0; r[0x510c]=0;
+    r[0x5100]=(middle ? 0x10000e1u : 0x1000021u) | id;
+    t.sourceSlotFlags=chained ? taskBar(3) : taskBar(6);
+    t.resultSlotFlags=middle ? taskBar(3) : taskBar(7);
+    record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
+    record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
+    if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (chained ? i : 0);
+    store(t.bytes,0,t.header[0]);
+    return t;
+}
+Task poolChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) {
+    return poolTask(gen,l.pool.op,l.pool.shape,true,i,scratchOffset,l.pool.continuationSync);
+}
+Task poolMiddleTask(Generation gen, const Layer &l, unsigned i, U32 sourceOffset, U32 resultOffset) {
+    return poolTask(gen,l.pool.op,l.pool.shape,true,i,sourceOffset,true,true,resultOffset);
+}
+}
+h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
+    Task t=poolTask(gen,op,s,false,0,0,false);
+    U32 outH=1,outW=1;
+    poolRefusal(gen,op,s,&outH,&outW);
+    const U32 c=s.channels;
+    h13::Program p;
+    p.task=streamPrologue(gen);
+    p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    const auto tensor=[](U32 ch, U32 h, U32 w, U32 index) {
+        const std::uint64_t rowBytes=align64(2*w),plane=rowBytes*h;
+        const auto bytes=(plane*ch+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,ch,h,w,plane,rowBytes},bytes};
+    };
+    p.inputs={tensor(c,s.height,s.width,5)}; p.output=tensor(c,outH,outW,4);
+    p.formulaBuilt=true;
+    return p;
+}
+// H17 dense fp16 classifier after a pooled head: a 1x1 conv on a 1x1 surface,
+// split into NE tasks of at most 512 outputs that all read the pooled scratch
+// surface and write disjoint output-channel ranges of the network output.
+// Slicing, per-NE block order, kernel layout and task words follow
+// aurora-silicon/vane 5d9e6f9 (Vane/Conv.lean, Tiling.lean, Graph.lean,
+// TaskStream.lean), MIT License, Copyright (c) 2026 Bartosz Nitka.
+namespace {
+using ClassifierBlocks=std::array<std::vector<std::pair<U32,U32>>,16>;
+// Output-channel group count: the smallest power of two covering the
+// per-NE output count, at most 16.
+U32 classifierOcg(U32 width) {
+    const U32 perNe=(width+15)/16;
+    U32 ocg=0;
+    while (ocg<4 && (1u<<ocg)<perNe) ++ocg;
+    return ocg;
+}
+// Per NE (slot): blocks of (first output relative to the slice, count). Full
+// rounds of 16 blocks of 1<<ocg outputs, then the tail split as evenly as
+// possible, the first NEs taking one extra.
+ClassifierBlocks classifierBlocks(U32 width) {
+    const U32 block=1u<<classifierOcg(width);
+    const U32 rounds=width/(16*block), tail=width%(16*block);
+    const U32 shortCount=tail/16, extra=tail%16;
+    ClassifierBlocks out;
+    for (U32 g=0;g<16;++g) {
+        for (U32 r=0;r<rounds;++r) out[g].push_back({r*16*block+g*block,block});
+        const U32 n=shortCount+(g<extra ? 1 : 0);
+        if (n) out[g].push_back({rounds*16*block+g*shortCount+std::min(g,extra),n});
+    }
+    return out;
+}
+std::array<U32,16> classifierSlotBytes(U32 cin, U32 width, bool bias) {
+    const auto blocks=classifierBlocks(width);
+    std::array<U32,16> out{};
+    for (U32 g=0;g<16;++g) {
+        U32 n=0;
+        for (const auto &b:blocks[g]) n+=b.second;
+        out[g]=align64(2*(cin+(bias ? 1 : 0))*n);
+    }
+    return out;
+}
+bool classifierSliceFits(U32 cin, U32 width, bool bias) {
+    if (!width || width>512) return false;
+    for (U32 n:classifierSlotBytes(cin,width,bias)) if (!n || n>0x10000) return false;
+    return true;
+}
+// The whole width when it fits; otherwise the widest repeating width that
+// fits together with its remainder, trying multiples of 32, then 16, 8, 1.
+std::vector<U32> classifierSlices(U32 cin, U32 cout, bool bias) {
+    if (classifierSliceFits(cin,cout,bias)) return {cout};
+    for (U32 step:{32u,16u,8u,1u})
+        for (U32 width=512-512%step;width;width-=step) {
+            const U32 full=cout/width, tail=cout%width;
+            if (classifierSliceFits(cin,width,bias) && (!tail || classifierSliceFits(cin,tail,bias))) {
+                std::vector<U32> out(full,width);
+                if (tail) out.push_back(tail);
+                return out;
+            }
+        }
+    return {};
+}
+// One classifier slice: physical task j of total, D=width outputs starting at
+// output channel first. Source: the pooled surface (slot 3 in a chain),
+// depKind 2. Result: the output surface (slot 7) at 64*first. src1 waits on
+// the PE (bit 22) after a pool.
+Task classifierTask(U32 cin, U32 width, U32 first, bool bias, unsigned j, unsigned total,
+                    U32 sourceSlot, U32 sourceOffset, U32 kernelBase, bool waitPe) {
+    if (j+1>0xff) throw std::invalid_argument("classifier task ID exceeds the 8-bit kernel-DMA field");
+    const bool last=j+1==total;
+    const U32 id=U32(j)<<16;
+    Task t;
+    t.header=last ? std::array<U32,9>{j,0,0x04000000,0,kDispatchLimitFinal,0,0,0,0x00050009}
+                  : std::array<U32,9>{j,0,0,0,kDispatchLimitMiddleH17,0,0,0,0x00050001};
+    auto &r=t.registers;
+    r[0x0004]=1; r[0x0008]=1; r[0x000c]=cin;
+    r[0x0014]=1; r[0x0018]=1; r[0x001c]=width;
+    r[0x0028]=0x5000a041; r[0x0034]=1; r[0x003c]=0x210000; r[0x0040]=classifierOcg(width);
+    r[0x004c]=0x200000;
+    r[0x4104]=0x142 | (waitPe ? 1u<<22 : 0u);
+    r[0x4110]=0; r[0x4114]=16; r[0x4118]=16*cin; r[0x411c]=16*cin; r[0x4120]=16*cin;
+    r[0x4148]=0x14a; r[0x414c]=16*cin;
+    r[0x4900]=0x10000082; r[0x4904]=0x103c00 | (bias ? 0x10u : 0u); r[0x4910]=0x3c00;
+    r[0x4d08]=0xce; r[0x4d18]=64; r[0x4d1c]=64; r[0x4d68]=0x1002031;
+    r[0x5110]=64; r[0x5114]=64; r[0x5138]=0x1302031;
+    r[0x5500]=(j+1)<<16 | (last ? 0x2c0 : 0x240);
+    const auto sizes=classifierSlotBytes(cin,width,bias);
+    U32 offset=0;
+    for (U32 g=0;g<16;++g) {
+        r[0x5520+4*g]=id | 0x21; r[0x5560+4*g]=offset; r[0x55a0+4*g]=sizes[g];
+        offset+=sizes[g];
+    }
+    if (last) {
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=id | 0xe0;
+        r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    }
+    packPlainGreedy(t);
+    r[0x5510]=kernelBase; r[0x5514]=0;
+    r[0x4d10]=sourceOffset; r[0x4d14]=0; r[0x4d00]=0x20000021 | id;
+    r[0x5108]=64*first; r[0x510c]=0; r[0x5100]=0x1000021 | id;
+    t.kernelSlotFlags=taskBar(8); t.sourceSlotFlags=taskBar(sourceSlot); t.resultSlotFlags=taskBar(7);
+    record(t,{0x5510,0x5514},t.kernelSlotFlags);
+    record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
+    record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
+    if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | j;
+    store(t.bytes,0,t.header[0]);
+    return t;
+}
+// Kernel bytes of one slice: per NE, each block's bias halfwords (when
+// enabled), then for each input channel the block's weights in output order;
+// zero padding to 64 bytes after the NE's last block.
+std::vector<std::uint8_t> packClassifierSlice(ConvShape s, U32 first, U32 width,
+                                              const std::uint8_t *weights,
+                                              const std::uint8_t *bias) {
+    const U32 cin=s.input.channels;
+    std::vector<std::uint8_t> out;
+    const auto half=[&](const std::uint8_t *p) { out.push_back(p[0]); out.push_back(p[1]); };
+    for (const auto &blocks:classifierBlocks(width)) {
+        for (const auto &[relative,count]:blocks) {
+            const U32 start=first+relative;
+            if (bias) for (U32 o=start;o<start+count;++o) half(bias+2*std::size_t(o));
+            for (U32 i=0;i<cin;++i)
+                for (U32 o=start;o<start+count;++o) half(weights+2*(std::size_t(o)*cin+i));
+        }
+        out.resize((out.size()+63)&~std::size_t(63),0);
+    }
+    return out;
+}
+}
+std::string classifierRefusal(Generation gen, ConvShape s) {
+    if (gen!=Generation::H17) return "a sliced classifier is encoded for H17 only";
+    if (s.kernel!=1 || s.kernelWidth!=1 || s.stride!=1 || s.groups!=1 ||
+        s.input.height!=1 || s.input.width!=1 || s.output.height!=1 || s.output.width!=1)
+        return "a sliced classifier is a dense 1x1 conv on a 1x1 surface";
+    // The slicing, waits and L2 placement are traced for these sizes only
+    // (vane 5d9e6f9 examples for a 7x7 pooled head). Cin 1280 is traced too,
+    // but no measured prefix produces 1280 channels yet.
+    if (s.input.channels!=1024 || (s.output.channels!=1000 && s.output.channels!=1024))
+        return "a sliced classifier covers Cin 1024 and Cout 1000 or 1024";
+    if (classifierSlices(s.input.channels,s.output.channels,s.bias).empty())
+        return "no classifier slice fits a 64 KiB kernel slot";
+    return {};
+}
+std::vector<std::uint32_t> classifierSliceWidths(Generation gen, ConvShape s) {
+    if (auto why=classifierRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
+    return classifierSlices(s.input.channels,s.output.channels,s.bias);
+}
+// The standalone form exists only so a linked compile can encode every layer
+// before linking; the chain replaces it (slot 6 source, no PE wait). It is
+// not a dispatchable program on its own.
+h13::Program encodeClassifier(Generation gen, ConvShape s, const std::uint8_t *weights,
+                              std::size_t size, const std::uint8_t *bias, std::size_t biasBytes,
+                              Layer *layerOut) {
+    const auto widths=classifierSliceWidths(gen,s);
+    const U32 cin=s.input.channels, cout=s.output.channels;
+    if (!weights || size!=std::size_t(cout)*cin*2 || s.bias!=(bias!=nullptr) ||
+        (bias && biasBytes!=std::size_t(cout)*2))
+        throw std::invalid_argument("a classifier needs Cout*Cin fp16 weights (and Cout bias halfwords)");
+    h13::Program p;
+    p.task=streamPrologue(gen);
+    U32 first=0, kernelBase=0;
+    for (std::size_t k=0;k<widths.size();++k) {
+        Task t=classifierTask(cin,widths[k],first,s.bias,unsigned(k),unsigned(widths.size()),
+                              6,0,kernelBase,false);
+        p.task.resize((p.task.size()+15)&~std::size_t(15),0);
+        p.kernelRelocations.push_back(p.task.size()+t.kernelRelocation);
+        p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+        const auto bytes=packClassifierSlice(s,first,widths[k],weights,bias);
+        U32 want=0; for (U32 n:classifierSlotBytes(cin,widths[k],s.bias)) want+=n;
+        if (bytes.size()!=want) throw std::logic_error("classifier kernel bytes disagree with the slot table");
+        p.constants.insert(p.constants.end(),bytes.begin(),bytes.end());
+        kernelBase+=want; first+=widths[k];
+    }
+    p.firstTaskBytes=p.task.size(); p.taskCount=U32(widths.size());
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    const auto tensor=[](U32 ch, U32 index) {
+        const std::uint64_t bytes=(std::uint64_t(64)*ch+0x3fff)&~std::uint64_t(0x3fff);
+        return h13::TensorLayout{index,{1,ch,1,1,64,64},bytes};
+    };
+    p.inputs={tensor(cin,5)}; p.output=tensor(cout,4);
+    p.formulaBuilt=true;
+    if (layerOut) { *layerOut=Layer{s,false}; layerOut->classifier=true; }
     return p;
 }
 void fuseRelu(h13::Program &p) {
@@ -2143,14 +3102,20 @@ h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
     const auto d=describeDramChain(gen,layers,DramEdgeForm::DependencyOnly,U32(region));
     h13::Program out;
     out.task=d.stream;
+    U32 firstTask=0;
     for (std::size_t i=0;i<programs.size();++i) {
         // Each standalone section is packed back to back; the chain's kernel
-        // bases are the running sum of the same chunk tables.
+        // bases are the running sum of the same chunk tables. A classifier
+        // layer is several tasks; it is last, so the edge parity stays by
+        // layer position.
         out.constants.insert(out.constants.end(),programs[i].constants.begin(),programs[i].constants.end());
-        if (layout) layout->push_back({U32(i),1,i!=0,(i-1)%2*region,i+1!=programs.size(),i%2*region});
+        const U32 tasks=layers[i].classifier ? programs[i].taskCount : 1u;
+        if (layout) layout->push_back({firstTask,tasks,i!=0,(i-1)%2*region,i+1!=programs.size(),i%2*region});
+        firstTask+=tasks;
     }
     if (out.constants.size()!=d.kernelBytes) throw std::logic_error("chain kernel bytes disagree with the descriptors");
-    out.firstTaskBytes=out.task.size(); out.taskCount=U32(programs.size());
+    if (firstTask!=d.tasks.size()) throw std::logic_error("chain task count disagrees with the descriptors");
+    out.firstTaskBytes=out.task.size(); out.taskCount=U32(d.tasks.size());
     out.constantOffsetBytes=(out.task.size()+63)&~std::size_t(63);
     out.kernelRelocations=d.kernelRelocations;
     out.scratchAllocationBytes=2*region;

@@ -86,6 +86,10 @@ static BOOL elementwiseShape(ANEGraphValue *value,
     return YES;
 }
 
+static bool sameShape(ane::h14::ElementwiseShape a, ane::h14::ElementwiseShape b) {
+    return a.channels == b.channels && a.height == b.height && a.width == b.width;
+}
+
 static BOOL binaryEncoding(NSString *name, ane::h14::BinaryOperation *encoding) {
     if ([name isEqualToString:@"add"]) *encoding = ane::h14::BinaryOperation::Add;
     else if ([name isEqualToString:@"mul"]) *encoding = ane::h14::BinaryOperation::Multiply;
@@ -921,6 +925,37 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                 return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                     target:targetName format:format outputDirectory:directory
                     schedule:schedule diagnostics:diagnostics error:error];
+    // An H17 two-source op outside the decoded templates takes the formula
+    // PE task of the convolution backend (per-op, one result).
+    if (target.generation == ane::h14::Generation::H17 &&
+        [schedule isEqualToString:@"per-op"] && function.returnValues.count == 1) {
+        NSMutableArray<ANEGraphOperation *> *operations = [NSMutableArray array];
+        for (ANEGraphOperation *operation in function.operations)
+            if (![operation.operationName isEqualToString:@"const"])
+                [operations addObject:operation];
+        ANEGraphOperation *only = operations.count == 1 ? operations[0] : nil;
+        ANEGraphValue *x = only.operands[@"x"].value, *y = only.operands[@"y"].value;
+        ane::h14::ElementwiseShape shape{}, shapeY{}, result{};
+        H14ParityPlan templated{};
+        if (only && [@[@"add", @"sub", @"mul", @"maximum", @"minimum"]
+                        containsObject:only.operationName] &&
+            function.returnValues[0] == only.results[0] && x && y &&
+            !constantValue(x) && !constantValue(y) &&
+            elementwiseShape(x, &shape) && elementwiseShape(y, &shapeY) &&
+            elementwiseShape(only.results[0], &result) &&
+            sameShape(shape, shapeY) && sameShape(shape, result) &&
+            !parityPlan(only, target.generation, &templated))
+            return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
+                target:targetName format:format outputDirectory:directory
+                schedule:schedule diagnostics:diagnostics error:error];
+        // Pooling has no decoded H17 template: the formula PE pool task.
+        if (only && [@[@"max_pool", @"avg_pool", @"reduce_mean"]
+                        containsObject:only.operationName] &&
+            function.returnValues[0] == only.results[0])
+            return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
+                target:targetName format:format outputDirectory:directory
+                schedule:schedule diagnostics:diagnostics error:error];
+    }
     if (target.generation == ane::h14::Generation::H17 &&
         ![schedule isEqualToString:@"per-op"])
         return reject(diagnostics, @"H17 schedule must be 'per-op' outside convolution graphs",

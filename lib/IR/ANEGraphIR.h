@@ -13,6 +13,14 @@ typedef NS_ENUM(NSUInteger, ANEElementType) {
     ANEElementTypeUInt64,
     ANEElementTypeBool,
     ANEElementTypeString,
+    // Constant weight codes only (quantized and palettized conv weights).
+    ANEElementTypeUInt8,
+    ANEElementTypeInt4,
+    ANEElementTypeUInt4,
+    ANEElementTypeUInt1,
+    ANEElementTypeUInt2,
+    ANEElementTypeUInt3,
+    ANEElementTypeUInt6,
 };
 
 typedef NS_ENUM(NSUInteger, ANEValueTypeKind) {
