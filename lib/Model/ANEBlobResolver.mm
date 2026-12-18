@@ -106,4 +106,18 @@ static NSData *loadBlob(ANEGraphArgument *blob, NSUInteger expectedBytes,
     }
     return loadBlob(blob, expectedBytes, modelRoot, diagnostics);
 }
+
++ (NSData *)loadBlobInArgument:(ANEGraphArgument *)argument
+                 expectedBytes:(NSUInteger)expectedBytes
+                      modelRoot:(NSURL *)modelRoot
+                    diagnostics:(ANEDiagnosticEngine *)diagnostics
+                          range:(ANESourceRange)range {
+    ANEGraphArgument *blob = findCall(argument, @"BLOBFILE");
+    if (!blob) {
+        emitError(diagnostics, @"ane.model.missing-blob-reference",
+                  @"attribute has no BLOBFILE payload", range);
+        return nil;
+    }
+    return loadBlob(blob, expectedBytes, modelRoot, diagnostics);
+}
 @end

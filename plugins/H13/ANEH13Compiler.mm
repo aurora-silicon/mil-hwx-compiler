@@ -18,6 +18,9 @@
 static thread_local int gConvGeneration = 0;
 // H16G/H17 layers encoded in this compile, in order, for --schedule linked.
 static thread_local std::vector<ane::h16::Layer> gConvLayers;
+// H17 --schedule linked: result name of the final 1x1 classifier conv after a
+// pooled head; that conv lowers to the sliced classifier.
+static thread_local std::string gH17ClassifierHead;
 static ane::h16::Generation convGeneration() {
     return gConvGeneration == 17 ? ane::h16::Generation::H17
                                 : ane::h16::Generation::H16G;
@@ -1219,6 +1222,115 @@ static BOOL constantValue(ANEGraphValue *value) {
     return [value.producer.operationName isEqualToString:@"const"];
 }
 
+/// H17 two-source Planar Engine elementwise op: two runtime fp16 rank-4
+/// operands of the result's own shape, inside the formula envelope.
+static BOOL peBinaryPlan(ANEGraphOperation *operation, ane::h16::PeBinaryOp *op,
+                         ane::h13::ElementwiseShape *shape) {
+    NSString *name = operation.operationName;
+    ane::h16::PeBinaryOp code;
+    if ([name isEqualToString:@"add"]) code = ane::h16::PeBinaryOp::Add;
+    else if ([name isEqualToString:@"sub"]) code = ane::h16::PeBinaryOp::Sub;
+    else if ([name isEqualToString:@"mul"]) code = ane::h16::PeBinaryOp::Mul;
+    else if ([name isEqualToString:@"maximum"]) code = ane::h16::PeBinaryOp::Max;
+    else if ([name isEqualToString:@"minimum"]) code = ane::h16::PeBinaryOp::Min;
+    else return NO;
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ANEGraphValue *y = operation.operands[@"y"].value;
+    ane::h13::ElementwiseShape a{}, b{}, out{};
+    if (operation.arguments.count != 2 || operation.results.count != 1 || !x || !y ||
+        constantValue(x) || constantValue(y) || !elementwiseShape(x, &a) ||
+        !elementwiseShape(y, &b) || !elementwiseShape(operation.results[0], &out) ||
+        a.channels != out.channels || a.height != out.height || a.width != out.width ||
+        b.channels != out.channels || b.height != out.height || b.width != out.width ||
+        !ane::h16::peBinaryRefusal(ane::h16::Generation::H17, out).empty())
+        return NO;
+    if (op) *op = code;
+    if (shape) *shape = out;
+    return YES;
+}
+
+static BOOL int32Vector(ANEGraphValue *value, NSUInteger count, long long *values);
+static BOOL constantString(ANEGraphValue *value, NSString **text);
+
+/// H17 single-source PE pooling: max_pool and avg_pool (coremltools
+/// signatures, ceil_mode false) or reduce_mean over H and W with keep_dims,
+/// on a runtime fp16 [1, C, H, W] input. NO with *why nil: not a pool op.
+static BOOL poolPlan(ANEGraphOperation *operation, ane::h16::PoolOp *op,
+                     ane::h16::PoolShape *shape, NSString **why) {
+    if (why) *why = nil;
+    NSString *name = operation.operationName;
+    const BOOL maxPool = [name isEqualToString:@"max_pool"];
+    const BOOL avgPool = [name isEqualToString:@"avg_pool"];
+    const BOOL mean = [name isEqualToString:@"reduce_mean"];
+    if (!maxPool && !avgPool && !mean) return NO;
+    const auto refuse = [why](NSString *text) { if (why) *why = text; return NO; };
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ane::h13::ElementwiseShape in{}, out{};
+    if (operation.results.count != 1 || !x || constantValue(x) ||
+        !elementwiseShape(x, &in) || !elementwiseShape(operation.results[0], &out))
+        return refuse(@"H17 pooling needs a runtime fp16 [1, C, H, W] input and result");
+    ane::h16::PoolShape s{};
+    s.channels = in.channels; s.height = in.height; s.width = in.width;
+    ane::h16::PoolOp code = maxPool ? ane::h16::PoolOp::Max
+        : (avgPool ? ane::h16::PoolOp::Average : ane::h16::PoolOp::Mean);
+    if (mean) {
+        long long axes[2] = {0, 0};
+        if (operation.arguments.count != 3 ||
+            !int32Vector(operation.operands[@"axes"].value, 2, axes) ||
+            !boolean(operation.arguments[@"keep_dims"], YES))
+            return refuse(@"H17 reduce_mean covers axes [2, 3] (H and W) with keep_dims true");
+        for (long long &axis : axes) if (axis < 0) axis += 4;
+        if (std::min(axes[0], axes[1]) != 2 || std::max(axes[0], axes[1]) != 3)
+            return refuse(@"H17 reduce_mean covers axes [2, 3] (H and W) with keep_dims true");
+    } else {
+        long long kernel[2] = {0, 0}, strides[2] = {0, 0}, pad[4] = {0, 0, 0, 0};
+        NSString *padType = nil;
+        if (operation.arguments.count != (avgPool ? 7u : 6u) ||
+            !int32Vector(operation.operands[@"kernel_sizes"].value, 2, kernel) ||
+            !int32Vector(operation.operands[@"strides"].value, 2, strides) ||
+            !int32Vector(operation.operands[@"pad"].value, 4, pad) ||
+            !constantString(operation.operands[@"pad_type"].value, &padType) ||
+            !boolean(operation.arguments[@"ceil_mode"], NO))
+            return refuse(@"H17 pooling needs constant kernel_sizes, strides, pad and pad_type, and ceil_mode false");
+        if (avgPool) {
+            if (boolean(operation.arguments[@"exclude_padding_from_average"], YES)) s.excludePad = true;
+            else if (boolean(operation.arguments[@"exclude_padding_from_average"], NO)) s.excludePad = false;
+            else return refuse(@"H17 avg_pool needs a constant exclude_padding_from_average");
+        }
+        for (long long v : kernel) if (v < 1 || v > 0xffff) return refuse(@"H17 pool kernel must be 1..65535");
+        for (long long v : strides) if (v < 1 || v > 2) return refuse(@"H17 pool strides must be 1 or 2");
+        for (long long v : pad) if (v < 0 || v > 0xffff) return refuse(@"H17 pool pads must be 0..65535");
+        s.kernelH = std::uint32_t(kernel[0]); s.kernelW = std::uint32_t(kernel[1]);
+        s.strideH = std::uint32_t(strides[0]); s.strideW = std::uint32_t(strides[1]);
+        const auto same = [](std::uint32_t input, std::uint32_t k, std::uint32_t stride,
+                             bool lower, std::uint32_t *before, std::uint32_t *after) {
+            const long long o = (input + stride - 1) / stride;
+            const long long total = std::max(0LL, (o - 1) * stride + k - (long long)input);
+            *before = std::uint32_t(lower ? total - total / 2 : total / 2);
+            *after = std::uint32_t(total) - *before;
+        };
+        if ([padType isEqualToString:@"same"] || [padType isEqualToString:@"same_lower"]) {
+            const bool lower = [padType isEqualToString:@"same_lower"];
+            same(s.height, s.kernelH, s.strideH, lower, &s.padTop, &s.padBottom);
+            same(s.width, s.kernelW, s.strideW, lower, &s.padLeft, &s.padRight);
+        } else if ([padType isEqualToString:@"custom"]) {
+            s.padTop = std::uint32_t(pad[0]); s.padBottom = std::uint32_t(pad[1]);
+            s.padLeft = std::uint32_t(pad[2]); s.padRight = std::uint32_t(pad[3]);
+        } else if (![padType isEqualToString:@"valid"])
+            return refuse(@"H17 pool pad_type must be valid, same, same_lower or custom");
+    }
+    std::uint32_t outH = 0, outW = 0;
+    const std::string refusal = ane::h16::poolRefusal(ane::h16::Generation::H17, code, s, &outH, &outW);
+    if (!refusal.empty())
+        return refuse([NSString stringWithFormat:@"H17 pooling: %s", refusal.c_str()]);
+    if (out.channels != s.channels || out.height != outH || out.width != outW)
+        return refuse([NSString stringWithFormat:
+            @"H17 pooling result must be [1, %u, %u, %u]", s.channels, outH, outW]);
+    if (op) *op = code;
+    if (shape) *shape = s;
+    return YES;
+}
+
 static double decodedFP16(uint16_t bits) {
     const uint16_t exponent = (bits >> 10) & 0x1fu;
     const uint16_t fraction = bits & 0x03ffu;
@@ -1578,6 +1690,312 @@ static BOOL normParityPlan(ANEGraphOperation *operation, H13NormPlan *plan) {
         return NO;
     *plan = candidate;
     return YES;
+}
+
+/// A bare number literal.
+static BOOL numberLiteral(ANEGraphArgument *argument, double *value) {
+    if (argument.kind != ANEGraphArgumentKindFloatingPoint &&
+        argument.kind != ANEGraphArgumentKindInteger) return NO;
+    const char *text = argument.text.UTF8String;
+    if (!text) return NO;
+    char *end = nullptr;
+    *value = std::strtod(text, &end);
+    return end != text && !*end && std::isfinite(*value);
+}
+
+/// Bits per stored element of a constant: 0 for types a constant cannot hold.
+static unsigned storedBits(ANEElementType type) {
+    switch (type) {
+    case ANEElementTypeFP32: case ANEElementTypeInt32: return 32;
+    case ANEElementTypeFP16: return 16;
+    case ANEElementTypeInt8: case ANEElementTypeUInt8: return 8;
+    case ANEElementTypeInt4: case ANEElementTypeUInt4: return 4;
+    case ANEElementTypeUInt1: return 1;
+    case ANEElementTypeUInt2: return 2;
+    case ANEElementTypeUInt3: return 3;
+    case ANEElementTypeUInt6: return 6;
+    default: return 0;
+    }
+}
+
+static BOOL signedInteger(ANEElementType type) {
+    return type == ANEElementTypeInt8 || type == ANEElementTypeInt4 ||
+           type == ANEElementTypeInt32;
+}
+
+/// A value as its MIL element type stores it: fp16 and fp32 round to
+/// nearest even; integers must be whole numbers in the type's range.
+static BOOL storedValue(ANEElementType type, double *value) {
+    if (type == ANEElementTypeFP16) {
+        const uint16_t bits = fp16Bits(*value);
+        if ((bits & 0x7c00u) == 0x7c00u) return NO;
+        *value = decodedFP16(bits);
+        return YES;
+    }
+    if (type == ANEElementTypeFP32) {
+        *value = static_cast<float>(*value);
+        return std::isfinite(*value);
+    }
+    const unsigned bits = storedBits(type);
+    if (!bits || *value != std::floor(*value)) return NO;
+    const double low = signedInteger(type) ? -std::ldexp(1.0, int(bits) - 1) : 0;
+    const double high = signedInteger(type) ? std::ldexp(1.0, int(bits) - 1) - 1
+                                            : std::ldexp(1.0, int(bits)) - 1;
+    return *value >= low && *value <= high;
+}
+
+/// Whether an operation binds `name` at all, as an attribute or an input.
+static BOOL bindsArgument(ANEGraphOperation *operation, NSString *name) {
+    return operation.attributes[name] || operation.arguments[name];
+}
+
+/// A constant argument of an operation: an attribute, a literal input
+/// binding, or the `val` of the `const` operation that feeds the input
+/// (iOS18 constexpr ops). nil when the binding is not a constant.
+static ANEGraphArgument *constantArgument(ANEGraphOperation *operation, NSString *name) {
+    if (ANEGraphArgument *attribute = operation.attributes[name]) return attribute;
+    ANEGraphArgument *argument = operation.arguments[name];
+    if (argument.kind != ANEGraphArgumentKindValue) return argument;
+    ANEGraphOperation *producer = argument.value.producer;
+    return [producer.operationName isEqualToString:@"const"] ? producer.attributes[@"val"] : nil;
+}
+
+/// The values of a constant: a scalar call such as `fp16(0x1p-3)`, or a typed
+/// tensor that holds one number, an inline list, or a BLOBFILE. A BLOBFILE
+/// stores elements little-endian, and codes under 8 bits packed from the
+/// least significant bit up (coremltools). Values are rounded to the type.
+static BOOL constantValues(ANEGraphArgument *argument, NSURL *modelRoot,
+                           ANEDiagnosticEngine *diagnostics, ANESourceRange range,
+                           ANEElementType *elementOut, NSArray<NSNumber *> **shapeOut,
+                           std::vector<double> *values,
+                           std::size_t maxCount = SIZE_MAX) {
+    values->clear();
+    if (argument.kind != ANEGraphArgumentKindCall || argument.callArguments.count != 1)
+        return NO;
+    ANEGraphArgument *payload = argument.callArguments[0].value;
+    ANEValueType *type = argument.calleeValueType;
+    ANEElementType element = ANEElementTypeInvalid;
+    NSArray<NSNumber *> *shape = @[];
+    if (!type) {
+        NSDictionary<NSString *, NSNumber *> *scalars = @{
+            @"fp16": @(ANEElementTypeFP16), @"fp32": @(ANEElementTypeFP32),
+            @"int8": @(ANEElementTypeInt8), @"uint8": @(ANEElementTypeUInt8),
+            @"int32": @(ANEElementTypeInt32)};
+        NSNumber *known = argument.calleeName ? scalars[argument.calleeName] : nil;
+        if (!known) return NO;
+        element = static_cast<ANEElementType>(known.unsignedIntegerValue);
+    } else {
+        if (type.kind != ANEValueTypeKindTensor) return NO;
+        element = type.elementType;
+        shape = type.shape;
+    }
+    // At most 2^28 elements, so the count and its packed bit length cannot wrap.
+    std::size_t count = 1;
+    for (NSNumber *dimension in shape) {
+        const std::size_t size = dimension.unsignedIntegerValue;
+        if (!size || size > (std::size_t(1) << 28) / count) return NO;
+        count *= size;
+    }
+    // A caller that knows the element count it needs refuses a larger
+    // tensor before its payload is loaded and expanded.
+    if (count > maxCount) return NO;
+    const unsigned bits = storedBits(element);
+    if (!bits) return NO;
+    *elementOut = element;
+    *shapeOut = shape;
+    double value = 0;
+    if (shape.count && payload.kind == ANEGraphArgumentKindCall &&
+        [payload.calleeName isEqualToString:@"BLOBFILE"]) {
+        NSData *data = [ANEBlobResolver loadBlobInArgument:argument
+            expectedBytes:(count * bits + 7) / 8 modelRoot:modelRoot
+            diagnostics:diagnostics range:range];
+        if (!data) return NO;
+        const auto *bytes = static_cast<const std::uint8_t *>(data.bytes);
+        values->reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            std::uint32_t raw = 0;
+            for (unsigned bit = 0; bit < bits; ++bit) {
+                const std::size_t at = index * bits + bit;
+                raw |= std::uint32_t(bytes[at / 8] >> (at % 8) & 1u) << bit;
+            }
+            if (element == ANEElementTypeFP16) {
+                if ((raw & 0x7c00u) == 0x7c00u) return NO;
+                value = decodedFP16(static_cast<uint16_t>(raw));
+            } else if (element == ANEElementTypeFP32) {
+                float word = 0;
+                std::memcpy(&word, &raw, 4);
+                if (!std::isfinite(word)) return NO;
+                value = word;
+            } else if (signedInteger(element) && bits < 32 && (raw >> (bits - 1) & 1u)) {
+                value = double(raw) - std::ldexp(1.0, int(bits));
+            } else {
+                value = signedInteger(element) ? double(std::int32_t(raw)) : double(raw);
+            }
+            values->push_back(value);
+        }
+        return YES;
+    }
+    if (shape.count) {
+        if (payload.kind != ANEGraphArgumentKindList || payload.elements.count != count)
+            return NO;
+        for (ANEGraphArgument *item in payload.elements) {
+            if (!numberLiteral(item, &value) || !storedValue(element, &value)) return NO;
+            values->push_back(value);
+        }
+        return YES;
+    }
+    if (!numberLiteral(payload, &value) || !storedValue(element, &value)) return NO;
+    values->push_back(value);
+    return YES;
+}
+
+/// One value, or one per output channel along axis 0. `rank` 1 takes shape
+/// [] or [n]; a larger rank needs exactly that rank, all dimensions after
+/// the first 1.
+static BOOL perOutputShape(NSArray<NSNumber *> *shape, NSUInteger rank,
+                           std::uint32_t outputs, std::size_t count) {
+    if (rank <= 1 ? shape.count > 1 : shape.count != rank) return NO;
+    for (NSUInteger axis = 1; axis < shape.count; ++axis)
+        if (shape[axis].unsignedIntegerValue != 1) return NO;
+    const std::size_t n = shape.count ? shape[0].unsignedIntegerValue : 1;
+    return (n == 1 || n == outputs) && count == n;
+}
+
+/// `axis = int32(0)` or a rank-0 int32 tensor holding 0.
+static BOOL axisZero(ANEGraphArgument *argument) {
+    long long axis = -1;
+    if (argument.kind == ANEGraphArgumentKindCall && argument.calleeValueType) {
+        ANEValueType *type = argument.calleeValueType;
+        if (type.kind != ANEValueTypeKindTensor || type.shape.count ||
+            type.elementType != ANEElementTypeInt32 || argument.callArguments.count != 1)
+            return NO;
+        argument = argument.callArguments[0].value;
+    }
+    return int32Literal(argument, &axis) && axis == 0;
+}
+
+static BOOL quantizedWeight(ANEGraphValue *weight) {
+    NSString *name = weight.producer.operationName;
+    return [name isEqualToString:@"constexpr_affine_dequantize"] ||
+           [name isEqualToString:@"constexpr_blockwise_shift_scale"] ||
+           [name isEqualToString:@"constexpr_lut_to_dense"];
+}
+
+/// The codes, scales, zero points, or palette of a quantized conv weight:
+/// - `constexpr_affine_dequantize` (iOS16): int8 or uint8 data, axis 0, one
+///   or Cout scales and zero points;
+/// - `constexpr_blockwise_shift_scale` (iOS18): int8, uint8, int4 or uint4
+///   data, scale and optional offset of shape [1|Cout, 1, 1, 1];
+/// - `constexpr_lut_to_dense` (iOS18): uint1/2/4/6/8 indices and one fp16
+///   palette of shape [1, 1, 1, 1, 2^bits, 1].
+/// Each dequantizes as (code - zero point) * scale, or palette[code].
+static BOOL quantConvWeight(ANEGraphValue *weight, std::uint32_t outputs,
+                            std::uint32_t reduction, NSURL *modelRoot,
+                            ANEDiagnosticEngine *diagnostics,
+                            ane::h16::QuantWeights *out, std::vector<std::uint8_t> *codes) {
+    using ane::h16::QuantFormat;
+    ANEGraphOperation *producer = weight.producer;
+    NSString *name = producer.operationName;
+    const NSUInteger errorsBefore = diagnostics.errorCount;
+    const std::size_t count = std::size_t(outputs) * reduction;
+    ANEElementType dataType = ANEElementTypeInvalid, type = ANEElementTypeInvalid;
+    NSArray<NSNumber *> *shape = nil;
+    std::vector<double> data, zero, scale, palette;
+    BOOL ok = NO;
+    if ([name isEqualToString:@"constexpr_affine_dequantize"]) {
+        ok = constantValues(constantArgument(producer, @"quantized_data"), modelRoot, diagnostics,
+                            producer.range, &dataType, &shape, &data, count) &&
+             (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8) &&
+             [shape isEqualToArray:weight.type.shape] &&
+             axisZero(constantArgument(producer, @"axis")) &&
+             constantValues(constantArgument(producer, @"zero_point"), modelRoot, diagnostics,
+                            producer.range, &type, &shape, &zero, outputs) &&
+             type == dataType && perOutputShape(shape, 1, outputs, zero.size()) &&
+             constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
+                            producer.range, &type, &shape, &scale, outputs) &&
+             (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
+             perOutputShape(shape, 1, outputs, scale.size());
+    } else if ([name isEqualToString:@"constexpr_blockwise_shift_scale"]) {
+        NSArray<NSNumber *> *scaleShape = nil;
+        ok = constantValues(constantArgument(producer, @"data"), modelRoot, diagnostics,
+                            producer.range, &dataType, &shape, &data, count) &&
+             (dataType == ANEElementTypeInt8 || dataType == ANEElementTypeUInt8 ||
+              dataType == ANEElementTypeInt4 || dataType == ANEElementTypeUInt4) &&
+             [shape isEqualToArray:weight.type.shape] &&
+             constantValues(constantArgument(producer, @"scale"), modelRoot, diagnostics,
+                            producer.range, &type, &scaleShape, &scale, count) &&
+             (type == ANEElementTypeFP16 || type == ANEElementTypeFP32) &&
+             perOutputShape(scaleShape, weight.type.shape.count, outputs, scale.size()) &&
+             // The offset, when bound, has the data type and the scale's shape.
+             (!bindsArgument(producer, @"offset") ||
+              (constantValues(constantArgument(producer, @"offset"), modelRoot, diagnostics,
+                              producer.range, &type, &shape, &zero, scale.size()) &&
+               type == dataType && [shape isEqualToArray:scaleShape]));
+    } else if ([name isEqualToString:@"constexpr_lut_to_dense"]) {
+        ok = !bindsArgument(producer, @"vector_axis") &&
+             constantValues(constantArgument(producer, @"indices"), modelRoot, diagnostics,
+                            producer.range, &dataType, &shape, &data, count) &&
+             (dataType == ANEElementTypeUInt1 || dataType == ANEElementTypeUInt2 ||
+              dataType == ANEElementTypeUInt4 || dataType == ANEElementTypeUInt6 ||
+              dataType == ANEElementTypeUInt8) &&
+             [shape isEqualToArray:weight.type.shape] &&
+             constantValues(constantArgument(producer, @"lut"), modelRoot, diagnostics,
+                            producer.range, &type, &shape, &palette,
+                            std::size_t(1) << storedBits(dataType)) &&
+             type == ANEElementTypeFP16 && shape.count == weight.type.shape.count + 2 &&
+             palette.size() == (std::size_t(1) << storedBits(dataType)) &&
+             shape[shape.count - 2].unsignedIntegerValue == palette.size() &&
+             shape.lastObject.unsignedIntegerValue == 1;
+    }
+    if (!ok || data.size() != count) {
+        if (diagnostics.errorCount != errorsBefore) return NO;
+        return reject(diagnostics,
+            @"H17 quantized conv weights need constexpr_affine_dequantize (int8/uint8, axis 0), "
+            @"constexpr_blockwise_shift_scale (int8/uint8/int4/uint4, per-tensor or per-output-channel "
+            @"scale and offset), or constexpr_lut_to_dense (uint1/2/4/6/8 indices, one fp16 palette)",
+            producer, convDiagnostic());
+    }
+    const unsigned bits = storedBits(dataType);
+    out->bits = bits;
+    out->format = !palette.empty() ? QuantFormat::Palette
+        : dataType == ANEElementTypeInt8 ? QuantFormat::Int8
+        : dataType == ANEElementTypeUInt8 ? QuantFormat::UInt8
+        : dataType == ANEElementTypeInt4 ? QuantFormat::Int4 : QuantFormat::UInt4;
+    codes->resize(count);
+    for (std::size_t index = 0; index < count; ++index)
+        (*codes)[index] = static_cast<std::uint8_t>(static_cast<int>(data[index]));
+    out->codes = codes->data();
+    out->count = count;
+    out->scales = scale;
+    out->zeroPoints.clear();
+    BOOL anyZero = NO;
+    for (double value : zero) anyZero |= value != 0;
+    if (anyZero)
+        for (std::uint32_t o = 0; o < outputs; ++o)
+            out->zeroPoints.push_back(static_cast<std::uint8_t>(
+                static_cast<int>(zero[zero.size() == 1 ? 0 : o])));
+    out->palette.clear();
+    for (double value : palette) out->palette.push_back(fp16Bits(value));
+    return YES;
+}
+
+/// A quantized-weight operation whose result is used only as conv weights:
+/// a constant the conv encodes, not an operation of its own.
+static BOOL convWeightOnly(ANEGraphOperation *operation, ANEGraphFunction *function) {
+    if (operation.results.count != 1 || !quantizedWeight(operation.results[0])) return NO;
+    ANEGraphValue *value = operation.results[0];
+    if ([function.returnValues containsObject:value]) return NO;
+    BOOL used = NO;
+    for (ANEGraphOperation *consumer in function.operations) {
+        if (!operationUsesValue(consumer, value)) continue;
+        if (![consumer.operationName isEqualToString:@"conv"] ||
+            consumer.operands[@"weight"].value != value) return NO;
+        for (NSString *key in consumer.operands)
+            if (![key isEqualToString:@"weight"] &&
+                consumer.operands[key].value == value) return NO;
+        used = YES;
+    }
+    return used;
 }
 
 struct H13ConvPlan {
@@ -2113,6 +2531,37 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     NSData *constantData = nil;
     NSString *manifestOperation = name;
 
+    ane::h16::PeBinaryOp peOperation{};
+    ane::h13::ElementwiseShape peShape{};
+    if (gConvGeneration == 17 && peBinaryPlan(operation, &peOperation, &peShape)) {
+        program = ane::h16::encodePeBinary(convGeneration(), peOperation, peShape);
+        ane::h16::Layer layer{};
+        layer.pe.enabled = true;
+        layer.pe.op = peOperation;
+        layer.pe.shape = peShape;
+        gConvLayers.push_back(layer);
+        *inputsOut = @[x, y];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
+    ane::h16::PoolOp poolOperation{};
+    ane::h16::PoolShape poolShape{};
+    if (gConvGeneration == 17 && poolPlan(operation, &poolOperation, &poolShape, nullptr)) {
+        program = ane::h16::encodePool(convGeneration(), poolOperation, poolShape);
+        ane::h16::Layer layer{};
+        layer.pool.enabled = true;
+        layer.pool.op = poolOperation;
+        layer.pool.shape = poolShape;
+        gConvLayers.push_back(layer);
+        *inputsOut = @[x];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
+
     H13BroadcastPlan broadcast{};
     ANEGraphValue *broadcastConstant = nil;
     if (broadcastPlan(operation, synthesizedConstants, preferNative, &broadcast,
@@ -2221,6 +2670,61 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         const std::uint32_t reduction = convolution.shape.input.channels /
             convolution.shape.groups * convolution.shape.kernel *
             convolution.shape.kernelWidth;
+        if (gConvGeneration == 17 && !gH17ClassifierHead.empty() &&
+            gH17ClassifierHead == operation.results[0].name.UTF8String) {
+            NSData *weights = resolvedConstants[convolution.weight.name];
+            if (!weights) {
+                weights = [ANEBlobResolver loadConstantForOperation:convolution.weight.producer
+                    expectedBytes:convolution.shape.output.channels * reduction * 2
+                    modelRoot:modelRoot diagnostics:diagnostics];
+                if (!weights) return NO;
+                resolvedConstants[convolution.weight.name] = weights;
+            }
+            NSData *biasData = nil;
+            if (convolution.bias) {
+                biasData = perChannelConstantData(convolution.bias,
+                    convolution.shape.output.channels, modelRoot, diagnostics,
+                    resolvedConstants);
+                if (!biasData) return NO;
+            }
+            ane::h16::Layer layer;
+            program = ane::h16::encodeClassifier(convGeneration(), convolution.shape,
+                static_cast<const std::uint8_t *>(weights.bytes), weights.length,
+                static_cast<const std::uint8_t *>(biasData.bytes), biasData.length, &layer);
+            gConvLayers.push_back(layer);
+            *inputsOut = @[x];
+            *constantInputOut = nil;
+            *constantDataOut = nil;
+            *manifestOperationOut = name;
+            return YES;
+        }
+        if (gConvGeneration && quantizedWeight(convolution.weight)) {
+            std::vector<std::uint8_t> codes;
+            ane::h16::QuantWeights quantized;
+            if (gConvGeneration != 17)
+                return reject(diagnostics, @"quantized conv weights are encoded for H17 only",
+                              operation, convDiagnostic());
+            if (!quantConvWeight(convolution.weight, convolution.shape.output.channels,
+                                 reduction, modelRoot, diagnostics, &quantized, &codes))
+                return NO;
+            NSData *biasData = nil;
+            if (convolution.bias) {
+                biasData = perChannelConstantData(convolution.bias,
+                    convolution.shape.output.channels, modelRoot, diagnostics,
+                    resolvedConstants);
+                if (!biasData) return NO;
+            }
+            ane::h16::Layer layer;
+            program = ane::h16::encodeConvQuant(convGeneration(), convolution.shape,
+                quantized, static_cast<const std::uint8_t *>(biasData.bytes),
+                biasData.length, &layer);
+            gConvLayers.push_back(layer);
+            *inputsOut = @[x];
+            *constantInputOut = nil;
+            *constantDataOut = nil;
+            *manifestOperationOut = name;
+            return YES;
+        }
         NSData *weights = resolvedConstants[convolution.weight.name];
         if (!weights) {
             weights = [ANEBlobResolver loadConstantForOperation:convolution.weight.producer
@@ -3047,8 +3551,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         return reject(diagnostics, @"formula conv target must be H16G or H17");
     struct Scope {
         int previous;
-        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); }
-        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); }
+        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); gH17ClassifierHead.clear(); }
+        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); gH17ClassifierHead.clear(); }
     } scope([target isEqualToString:@"H17"] ? 17 : 16);
     if (![format isEqualToString:@"hwx"])
         return reject(diagnostics, @"H16G/H17 formula conv packages require HWX", nil, convDiagnostic());
@@ -3169,27 +3673,72 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
     NSMutableArray<ANEGraphOperation *> *sourceOperations = [NSMutableArray array];
     for (ANEGraphOperation *candidate in function.operations)
-        if (![candidate.operationName isEqualToString:@"const"])
+        if (![candidate.operationName isEqualToString:@"const"] &&
+            !(gConvGeneration == 17 && convWeightOnly(candidate, function)))
             [sourceOperations addObject:candidate];
     if (!sourceOperations.count)
         return reject(diagnostics, @"H13 requires at least one operation");
 
     if (gConvGeneration) {
         NSHashTable<ANEGraphOperation *> *fused = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        // H17 linked: a pool whose result feeds the final conv (a pooled head
+        // and its sliced classifier).
+        ANEGraphOperation *poolBeforeClassifier = nil;
+        if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+            sourceOperations.count >= 3) {
+            ANEGraphOperation *last = sourceOperations.lastObject;
+            ANEGraphOperation *before = sourceOperations[sourceOperations.count - 2];
+            if ([last.operationName isEqualToString:@"conv"] &&
+                last.operands[@"x"].value == before.results[0] &&
+                ([before.operationName isEqualToString:@"max_pool"] ||
+                 [before.operationName isEqualToString:@"avg_pool"] ||
+                 [before.operationName isEqualToString:@"reduce_mean"]))
+                poolBeforeClassifier = before;
+        }
         for (ANEGraphOperation *candidate in sourceOperations) {
             if ([candidate.operationName isEqualToString:@"conv"]) {
                 H13ConvPlan plan{};
                 if (!convParityPlan(candidate, &plan))
                     return reject(diagnostics, @"H16G/H17 conv requires rank-4 batch-one fp16 SAME, zero explicit pads and unit dilation", candidate, convDiagnostic());
-                const auto refusal=ane::h16::executableRefusal(plan.shape);
+                const bool classifierHead = poolBeforeClassifier &&
+                    candidate == sourceOperations.lastObject;
+                const auto refusal=classifierHead
+                    ? (quantizedWeight(plan.weight)
+                        ? std::string("a sliced classifier takes fp16 weights")
+                        : ane::h16::classifierRefusal(convGeneration(), plan.shape))
+                    : quantizedWeight(plan.weight)
+                    ? ane::h16::quantConvRefusal(convGeneration(), plan.shape)
+                    : ane::h16::executableRefusal(plan.shape);
                 if (!refusal.empty())
                     return reject(diagnostics, [NSString stringWithUTF8String:refusal.c_str()], candidate, convDiagnostic());
                 ConvPostFusion fusion{};
+                // H17 fuses clip (ReLU6) as an activation table on fp16 weights.
                 if (convPostOperation(sourceOperations, candidate,
-                        function.returnValues, &fusion) && !fusion.clip)
+                        function.returnValues, &fusion) &&
+                    (!fusion.clip || (gConvGeneration == 17 && !quantizedWeight(plan.weight))))
                     [fused addObject:fusion.consumer];
+            } else if (gConvGeneration == 17 &&
+                       (sourceOperations.count == 1 ||
+                        ([schedule isEqualToString:@"linked"] &&
+                         candidate == sourceOperations.lastObject)) &&
+                       peBinaryPlan(candidate, nullptr, nullptr)) {
+                // A standalone two-source PE op (add, sub, mul, maximum,
+                // minimum), or the residual tail of a linked chain.
+            } else if (gConvGeneration == 17 &&
+                       (sourceOperations.count == 1 ||
+                        ([schedule isEqualToString:@"linked"] &&
+                         candidate == sourceOperations.lastObject) ||
+                        candidate == poolBeforeClassifier) &&
+                       ([candidate.operationName isEqualToString:@"max_pool"] ||
+                        [candidate.operationName isEqualToString:@"avg_pool"] ||
+                        [candidate.operationName isEqualToString:@"reduce_mean"])) {
+                // A PE pool (window <= 5x5, global, or mean over H, W), standalone
+                // or the pooled head of a linked chain.
+                NSString *poolWhy = nil;
+                if (!poolPlan(candidate, nullptr, nullptr, &poolWhy))
+                    return reject(diagnostics, poolWhy, candidate, convDiagnostic());
             } else if (![fused containsObject:candidate]) {
-                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU", candidate, convDiagnostic());
+                return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights, and a standalone same-shape add/sub/mul/maximum/minimum)", candidate, convDiagnostic());
             }
         }
     }
@@ -3231,6 +3780,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
 
     BOOL chainSchedule = [schedule isEqualToString:@"chain"];
+    BOOL linkedPeTail = NO, linkedPeSkipFirst = NO, linkedPoolTail = NO, linkedPoolHead = NO;
     if (linkedSchedule) {
         if (function.inputs.count != 1 || function.returnValues.count != 1)
             return reject(diagnostics,
@@ -3240,6 +3790,59 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         NSUInteger convolutions = 0;
         for (ANEGraphOperation *candidate in sourceOperations) {
             NSString *kind = candidate.operationName;
+            // H17: the chain may end in a two-source PE op of the chain
+            // result and the program input (a residual skip).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                candidate == sourceOperations.lastObject && convolutions &&
+                peBinaryPlan(candidate, nullptr, nullptr)) {
+                ANEGraphValue *x = candidate.operands[@"x"].value;
+                ANEGraphValue *y = candidate.operands[@"y"].value;
+                ANEGraphValue *skip = function.inputs[0];
+                if (x == current && y == skip) linkedPeSkipFirst = NO;
+                else if (y == current && x == skip) linkedPeSkipFirst = YES;
+                else
+                    return reject(diagnostics,
+                        @"H17 linked scheduling ends in a two-source op only of the chain result and the program input",
+                        candidate, @"h13.linked-outside-envelope");
+                linkedPeTail = YES;
+                current = candidate.results[0];
+                continue;
+            }
+            // H17: or in a PE pool of the chain result (a pooled head).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                candidate == sourceOperations.lastObject && convolutions &&
+                candidate.operands[@"x"].value == current &&
+                poolPlan(candidate, nullptr, nullptr, nullptr)) {
+                linkedPoolTail = YES;
+                current = candidate.results[0];
+                continue;
+            }
+            // H17: or in a pool followed by a final dense 1x1 classifier
+            // conv of the pooled 1x1 surface (sliced into NE tasks).
+            if (gConvGeneration == 17 && [schedule isEqualToString:@"linked"] &&
+                sourceOperations.count >= 2 &&
+                candidate == sourceOperations[sourceOperations.count - 2] && convolutions &&
+                candidate.operands[@"x"].value == current &&
+                poolPlan(candidate, nullptr, nullptr, nullptr)) {
+                ANEGraphOperation *head = sourceOperations.lastObject;
+                H13ConvPlan plan{};
+                if ([head.operationName isEqualToString:@"conv"] &&
+                    head.operands[@"x"].value == candidate.results[0] &&
+                    convParityPlan(head, &plan)) {
+                    const auto why = quantizedWeight(plan.weight)
+                        ? std::string("quantized weights are not sliced")
+                        : ane::h16::classifierRefusal(convGeneration(), plan.shape);
+                    if (!why.empty())
+                        return reject(diagnostics,
+                            [@"H17 linked scheduling continues a pool only into a final sliced classifier: "
+                                stringByAppendingString:@(why.c_str())],
+                            head, @"h13.linked-outside-envelope");
+                    linkedPoolHead = YES;
+                    gH17ClassifierHead = head.results[0].name.UTF8String;
+                    current = candidate.results[0];
+                    continue;
+                }
+            }
             BOOL conv = [kind isEqualToString:@"conv"];
             if ((!conv && ![kind isEqualToString:@"relu"] &&
                     ![kind isEqualToString:@"clip"]) ||
@@ -3255,7 +3858,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     candidate, @"h13.linked-outside-envelope");
             current = candidate.results[0];
         }
-        if (convolutions < (linkedRing ? 1u : 2u) ||
+        if (convolutions < (linkedRing || linkedPeTail || linkedPoolTail ? 1u : 2u) ||
             current != function.returnValues[0])
             return reject(diagnostics,
                 linkedRing
@@ -4251,12 +4854,18 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             H13NormPlan normalizationPlan{};
             H13BroadcastPlan broadcastPlanned{};
             ANEGraphValue *broadcastConstant = nil;
-            BOOL broadcast = broadcastPlan(operation, synthesizedConstants,
+            // An H17 two-source PE op is one whole-tensor task (lowerOperation).
+            const BOOL peBinary = gConvGeneration == 17 &&
+                peBinaryPlan(operation, nullptr, nullptr);
+            // An H17 pool is one whole-tensor PE task as well.
+            const BOOL pePool = gConvGeneration == 17 &&
+                poolPlan(operation, nullptr, nullptr, nullptr);
+            BOOL broadcast = !peBinary && !pePool && broadcastPlan(operation, synthesizedConstants,
                                            !chainSchedule, &broadcastPlanned, &broadcastConstant);
-            BOOL parity = !broadcast &&
+            BOOL parity = !peBinary && !pePool && !broadcast &&
                 parityPlan(operation, synthesizedConstants, !chainSchedule, &operationPlan);
             H13ConvPlan convolutionPlan{};
-            BOOL normalization = !parity && !broadcast &&
+            BOOL normalization = !peBinary && !pePool && !parity && !broadcast &&
                 normParityPlan(operation, &normalizationPlan);
             BOOL convolution = !parity && !broadcast && !normalization &&
                 convParityPlan(operation, &convolutionPlan);
@@ -4360,6 +4969,26 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (convolutionPlan.bias)
                     recordTensor(tensors, convolutionPlan.bias,
                                  convolutionPlan.bias.type.shape, @"constant");
+            } else if (peBinary) {
+                NSUInteger elements = 0;
+                if (!tensorElementCount(operation.results[0], &elements))
+                    return reject(diagnostics,
+                        @"H17 PE operation result must have a positive static shape",
+                        operation);
+                inputSliceElements = inputPhysicalElements = elements;
+                outputSliceElements = outputPhysicalElements = elements;
+            } else if (pePool) {
+                NSUInteger elements = 0;
+                if (!tensorElementCount(operation.operands[@"x"].value, &elements))
+                    return reject(diagnostics,
+                        @"H17 pool input must have a positive static shape",
+                        operation);
+                inputSliceElements = inputPhysicalElements = elements;
+                if (!tensorElementCount(operation.results[0], &elements))
+                    return reject(diagnostics,
+                        @"H17 pool result must have a positive static shape",
+                        operation);
+                outputSliceElements = outputPhysicalElements = elements;
             } else if ([binaryNames containsObject:operation.operationName]) {
                 NSUInteger elements = 0;
                 if (tensorElementCount(operation.results[0], &elements)) {
@@ -4441,7 +5070,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     }
                 } else if (batched) {
                     inputOffset = outputOffset = 0;
-                } else if (parity || broadcast || normalization || convolution) {
+                } else if (parity || broadcast || normalization || convolution || peBinary ||
+                           pePool) {
                     outputOffset =
                         [[outputBaseOffsets objectForKey:operation] unsignedIntegerValue];
                 } else if (!tiled && !booleanLowered && !linearParity &&
@@ -4480,7 +5110,13 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         ane::h13::PostOperation::Relu);
                     manifestOperation = @"conv+relu";
                 } else if (clipBounds) {
-                    ane::h13::fuseConvClip(program,
+                    if (gConvGeneration) {
+                        if (gConvLayers.empty())
+                            throw std::logic_error("fused clip has no conv layer");
+                        program = ane::h16::fuseClipLut(convGeneration(), program,
+                            gConvLayers.back(), clipBounds[0].unsignedShortValue,
+                            clipBounds[1].unsignedShortValue);
+                    } else ane::h13::fuseConvClip(program,
                         clipBounds[0].unsignedShortValue,
                         clipBounds[1].unsignedShortValue);
                     manifestOperation = @"conv+clip";
@@ -4589,7 +5225,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         : (convolution ? (program.formulaBuilt
                                               ? (gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv")
                                               : @"apple-parity-conv")
-                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified")))),
+                        : (peBinary ? @"h17-formula-pe"
+                        : (pePool ? @"h17-formula-pool"
+                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified")))))),
                     @"operation": manifestOperation,
                     @"inputs": inputRecords, @"constantInputs": constantInputs,
                     @"outputs": @[outputRecord],
@@ -4611,9 +5249,29 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     "h13.linked-outside-envelope: linked program bookkeeping is inconsistent");
             for (NSDictionary *record in programRecords)
                 if (![record[@"encoder"] isEqualToString:
-                        gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv"])
+                        gConvGeneration ? @"h16-h17-formula-conv" : @"h13-generic-conv"] &&
+                    !(linkedPeTail && record == programRecords.lastObject &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pe"]) &&
+                    !(linkedPoolTail && record == programRecords.lastObject &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pool"]) &&
+                    !(linkedPoolHead && programRecords.count >= 2 &&
+                      record == programRecords[programRecords.count - 2] &&
+                      [record[@"encoder"] isEqualToString:@"h17-formula-pool"]))
                     throw std::invalid_argument(
                         "h13.linked-outside-envelope: every linked layer must be a formula-built convolution");
+            if (linkedPeTail) {
+                if (gConvLayers.empty() || !gConvLayers.back().pe.enabled)
+                    throw std::logic_error("h17.linked: the PE tail has no layer record");
+                gConvLayers.back().pe.skipFirst = linkedPeSkipFirst;
+                const char *sync = getenv("MILHWXC_H17_PE_TAIL_SYNC");
+                gConvLayers.back().pe.continuationSync = sync && !strcmp(sync, "continuation");
+            }
+            if (linkedPoolTail) {
+                if (gConvLayers.empty() || !gConvLayers.back().pool.enabled)
+                    throw std::logic_error("h17.linked: the pool tail has no layer record");
+                const char *sync = getenv("MILHWXC_H17_PE_TAIL_SYNC");
+                gConvLayers.back().pool.continuationSync = sync && !strcmp(sync, "continuation");
+            }
             std::vector<ane::h13::LinkedLayer> layout;
             if (gConvGeneration && gConvLayers.size() != chainPrograms.size())
                 throw std::logic_error(

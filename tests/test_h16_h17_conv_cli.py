@@ -114,6 +114,8 @@ def main():
             assert result.returncode != 0 and diagnostic in result.stderr, (name, result.stderr)
             assert not output.exists(), name
         linked_chain(root)
+        if TARGET == 'H17':
+            h17_pe_reduce_slices(root)
     print(f'{TARGET} conv CLI PASS: {count} kernel packages (dense and sparse), bias, nonuniform weights, '
           f'linked DRAM chain, padding/dilation/schedule/format refusals')
 
@@ -178,6 +180,90 @@ def linked_chain(root):
         assert int(tasks[i]['blocks']['0x04d00']['words']['0x04d00'], 16) == 0x20000021 | i << 16
         assert int(tasks[i - 1]['blocks']['0x05100']['words']['0x05100'], 16) & 0xff == \
             (0xe1 if TARGET == 'H17' else 0xf1)
+
+
+def h17_pe_reduce_slices(root):
+    """Multi-pass H17 PE reductions above 384 channels split into <= 384-channel
+    tasks both standalone and inside a linked conv -> reduce_mean -> classifier."""
+    import struct
+    for c, h, w, want_slices in ((64, 7, 7, [64]), (384, 7, 7, [384]),
+                                 (512, 7, 7, [384, 128]),
+                                 (1024, 7, 7, [384, 384, 256]),
+                                 (1024, 8, 8, [384, 384, 256])):
+        mil = (
+            'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
+            f'  func main<ios18>(tensor<fp16, [1, {c}, {h}, {w}]> x) {{\n'
+            '    tensor<int32, [2]> ax = const()[name = string("ax"), val = tensor<int32, [2]>([2, 3])];\n'
+            '    bool kd = const()[name = string("kd"), val = bool(true)];\n'
+            f'    tensor<fp16, [1, {c}, 1, 1]> y = reduce_mean(axes = ax, keep_dims = kd, x = x)[name = string("y")];\n'
+            '  } -> (y);\n}\n')
+        result, output = compile_case(root, f'reduce-c{c}-{h}x{w}', mil)
+        assert result.returncode == 0, (c, h, w, result.stderr)
+        got = parse_hwx((output / 'program-0.hwx').read_bytes(), ISA)
+        assert not got['task_decode_errors'], got['task_decode_errors']
+        tasks = got['task_descriptors']
+        assert len(tasks) == len(want_slices), (c, len(tasks), want_slices)
+        assert got['program_descriptor']['task_count'] == len(want_slices)
+        c0 = 0
+        in_plane = h * ((2 * w + 63) & ~63)
+        for idx, sc in enumerate(want_slices):
+            w0 = tasks[idx]['blocks']['0x00000']['words']
+            w41 = tasks[idx]['blocks']['0x04100']['words']
+            w4d = tasks[idx]['blocks']['0x04d00']['words']
+            w51 = tasks[idx]['blocks']['0x05100']['words']
+            assert int(w0['0x0000c'], 16) == sc
+            assert (int(w0['0x00044'], 16) >> 4) == 0  # peTile.m == 0
+            assert int(w4d['0x04d10'], 16) == c0 * in_plane
+            assert int(w51['0x05108'], 16) == c0 * 64
+            assert int(w41['0x04104'], 16) == (0x500172 if idx == 0 else 0x400142)
+            c0 += sc
+
+    # Linked conv 512->1024 7x7 -> reduce_mean -> 1024->1000 classifier.
+    blob_bytes = bytearray(struct.pack('<II', 1, 2) + bytes(56))
+    offsets = []
+    for n in (1024 * 512, 1024, 1000 * 1024, 1000):
+        meta = len(blob_bytes)
+        offsets.append(meta)
+        payload = bytes(2 * n)
+        blob_bytes += struct.pack('<IIQQ', 0xDEADBEEF, 1, len(payload), meta + 64) + bytes(40) + payload
+        blob_bytes += bytes((-len(blob_bytes)) % 64)
+    (root / 'pooled_cls.bin').write_bytes(blob_bytes)
+    mil = (
+        'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
+        '  func main<ios18>(tensor<fp16, [1, 512, 7, 7]> x) {\n'
+        '    tensor<int32, [2]> st = const()[name = string("st"), val = tensor<int32, [2]>([1, 1])];\n'
+        '    string pt = const()[name = string("pt"), val = string("same")];\n'
+        '    tensor<int32, [4]> pd = const()[name = string("pd"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n'
+        '    tensor<int32, [2]> dl = const()[name = string("dl"), val = tensor<int32, [2]>([1, 1])];\n'
+        '    int32 gr = const()[name = string("gr"), val = int32(1)];\n'
+        f'    tensor<fp16, [1024, 512, 1, 1]> w1 = const()[name = string("w1"), val = tensor<fp16, [1024, 512, 1, 1]>(BLOBFILE(path = string("@model_path/pooled_cls.bin"), offset = uint64({offsets[0]})))];\n'
+        f'    tensor<fp16, [1024]> b1 = const()[name = string("b1"), val = tensor<fp16, [1024]>(BLOBFILE(path = string("@model_path/pooled_cls.bin"), offset = uint64({offsets[1]})))];\n'
+        '    tensor<fp16, [1, 1024, 7, 7]> c1 = conv(bias = b1, dilations = dl, groups = gr, pad = pd, pad_type = pt, strides = st, weight = w1, x = x)[name = string("c1")];\n'
+        '    tensor<int32, [2]> ax = const()[name = string("ax"), val = tensor<int32, [2]>([2, 3])];\n'
+        '    bool kd = const()[name = string("kd"), val = bool(true)];\n'
+        '    tensor<fp16, [1, 1024, 1, 1]> p = reduce_mean(axes = ax, keep_dims = kd, x = c1)[name = string("p")];\n'
+        f'    tensor<fp16, [1000, 1024, 1, 1]> w2 = const()[name = string("w2"), val = tensor<fp16, [1000, 1024, 1, 1]>(BLOBFILE(path = string("@model_path/pooled_cls.bin"), offset = uint64({offsets[2]})))];\n'
+        f'    tensor<fp16, [1000]> b2 = const()[name = string("b2"), val = tensor<fp16, [1000]>(BLOBFILE(path = string("@model_path/pooled_cls.bin"), offset = uint64({offsets[3]})))];\n'
+        '    tensor<fp16, [1, 1000, 1, 1]> y = conv(bias = b2, dilations = dl, groups = gr, pad = pd, pad_type = pt, strides = st, weight = w2, x = p)[name = string("y")];\n'
+        '  } -> (y);\n}\n')
+    result, linked = compile_case(root, 'pooled-cls-linked', mil, ('--schedule', 'linked'))
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((linked / 'manifest.json').read_text())
+    layers = manifest['programs'][0]['layers']
+    assert [l['taskDescriptors'] for l in layers] == [1, 3, 3], layers
+    got = parse_hwx((linked / 'program-0.hwx').read_bytes(), ISA)
+    assert not got['task_decode_errors'], got['task_decode_errors']
+    tasks = got['task_descriptors']
+    assert len(tasks) == 7
+    # Pool tasks 1..3: 384, 384, 256 channels; tasks 2..3 serialize via waitPe22.
+    assert [int(tasks[i]['blocks']['0x00000']['words']['0x0000c'], 16) for i in (1, 2, 3)] == [384, 384, 256]
+    assert int(tasks[1]['blocks']['0x04100']['words']['0x04104'], 16) == 0x162
+    assert int(tasks[2]['blocks']['0x04100']['words']['0x04104'], 16) == 0x400162
+    assert int(tasks[3]['blocks']['0x04100']['words']['0x04104'], 16) == 0x400162
+    # Classifier tasks 4..6 follow the last pool task ID and wait on PE.
+    for tid in (4, 5, 6):
+        assert int(tasks[tid]['blocks']['0x04d00']['words']['0x04d00'], 16) == (0x20000021 | tid << 16)
+        assert int(tasks[tid]['blocks']['0x04100']['words']['0x04104'], 16) == 0x400142
 
 
 # The first 16 task-stream bytes: the H16 prologue (u32 1, twelve zero bytes)

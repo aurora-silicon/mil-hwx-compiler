@@ -9,12 +9,65 @@
 namespace ane::h16 {
 enum class Generation { H16G, H17 };
 using ConvShape = h13::ConvShape;
+/// H17 two-source Planar Engine elementwise op (0x4500 PeOp) on two fp16
+/// tensors of one shape: result = source1 op source2.
+enum class PeBinaryOp : std::uint32_t {
+    Add = 0x00080000, Sub = 0x000c0000, Mul = 0x00080004,
+    Max = 0x00080008, Min = 0x0008000c,
+};
+/// Single-source PE pooling on H17: a max or average window of at most 5x5
+/// (stride 1 or 2), a larger window that covers all of H and W without
+/// padding (a global pool), or Mean: reduce_mean over H and W (keep dims;
+/// the kernel, stride and pad fields are ignored).
+enum class PoolOp : std::uint8_t { Max, Average, Mean };
+struct PoolShape {
+    std::uint32_t channels = 0, height = 0, width = 0;
+    std::uint32_t kernelH = 1, kernelW = 1, strideH = 1, strideW = 1;
+    std::uint32_t padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
+    bool excludePad = true;  // Average: divide by the real pixels in the window
+};
 struct Layer {
     ConvShape shape;
     bool relu = false;
     // Kernel bytes per lane when they depend on the weights (sparse
     // stride-2 sections); all zero derives them from the shape.
     std::array<std::uint32_t,16> kernelChunks{};
+    // Quantized or palettized weights (H17): the 0x4900-0x4910 words of the task.
+    struct Quant {
+        bool enabled = false;
+        std::uint8_t kind = 1;           // 0x4900[3:0] wKind
+        std::uint8_t width = 8;          // 0x4900[7:4] bits per code
+        bool zeroPoints = false;         // 0x4900[24] hasZP (clears the H17 flag)
+        bool palette = false;            // 0x4904 unscaled nibble 0xf
+        bool perLaneScale = false;
+        std::uint16_t tensorScale = 0;   // 0x4910[15:0], fp16; 0 per lane
+        std::uint16_t scaleExponent = 0; // 0x4910[31:16]
+        std::uint16_t biasShift = 0;     // 0x490c[31:16]
+    } quant{};
+    // Fused activation table (H17 clip / ReLU6): 128 bytes in front of every
+    // kernel chunk, enabled by 0x4904 bit 17 in place of the ReLU bit.
+    bool lut = false;
+    // H17 linked chains only: the last layer is a two-source PE op of the
+    // chain result and the program input (a residual skip) instead of a conv.
+    struct PeTail {
+        bool enabled = false;
+        PeBinaryOp op = PeBinaryOp::Add;
+        h13::ElementwiseShape shape{};
+        bool skipFirst = false;   // the program input is source 1 (op(skip, chain))
+        bool continuationSync = false; // vane's later-task port configs, not the standalone ones
+    } pe{};
+    // H17 linked chains only: the last layer is a PE pool of the chain
+    // result (a pooled head) instead of a conv.
+    struct PoolTail {
+        bool enabled = false;
+        PoolOp op = PoolOp::Average;
+        PoolShape shape{};
+        bool continuationSync = false; // vane's later-task port configs, not the standalone ones
+    } pool{};
+    // H17 linked chains only: the last layer is a dense 1x1 classifier on the
+    // pooled 1x1 surface, split into NE tasks of at most 512 outputs. The
+    // pool before it becomes a middle task.
+    bool classifier = false;
 };
 struct Task {
     std::array<std::uint32_t, 9> header{};
@@ -274,9 +327,31 @@ h13::Program encodeConv(Generation generation, ConvShape shape,
                         const std::uint8_t *weights, std::size_t weightBytes,
                         const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
                         Layer *layerOut = nullptr);
+/// Quantized or palettized conv weights in MIL `[Cout, Cin, kh, kw]` order,
+/// one code per byte (signed codes in two's complement). Integer formats
+/// dequantize as (code - zeroPoint) * scale; palettes as palette[code].
+enum class QuantFormat : std::uint8_t { UInt8 = 0, Int8 = 1, UInt4 = 4, Int4 = 5, Palette = 6 };
+struct QuantWeights {
+    QuantFormat format = QuantFormat::Int8;
+    unsigned bits = 8;                     // 8, 4, or palette 1/2/4/6/8
+    const std::uint8_t *codes = nullptr;
+    std::size_t count = 0;
+    std::vector<double> scales;            // integer formats: 1 or Cout
+    std::vector<std::uint8_t> zeroPoints;  // integer formats: empty or Cout, in code form
+    std::vector<std::uint16_t> palette;    // palette: 2^bits fp16 entries
+};
+/// Empty when encodeConvQuant covers the layer: H17, dense 1x1 stride 1 with a
+/// measured schedule and Cout/16 output lanes in one chunk per NE.
+std::string quantConvRefusal(Generation generation, ConvShape shape);
+h13::Program encodeConvQuant(Generation generation, ConvShape shape,
+                             const QuantWeights &weights,
+                             const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
+                             Layer *layerOut = nullptr);
 // One program of the encoded standalone layers linked through DRAM scratch
 // (slot 3, two ping-pong regions) with the DependencyMode edge form, which
-// ran exactly on the J700 (MobileNetV1 224, 28 tasks).
+// ran exactly on the J700 (MobileNetV1 224, 28 tasks). On H17 the chain may
+// end in a PE tail, a pool, or a pool and a sliced classifier (several tasks
+// for one layer; the layout gives each layer's first task and task count).
 h13::Program linkDramChain(Generation generation, const std::vector<Layer> &layers,
                            const std::vector<h13::Program> &programs,
                            std::vector<h13::LinkedLayer> *layout);
@@ -291,4 +366,43 @@ h13::Program linkMobileNetL2(Generation generation,
                              MobileNetL2Variant variant,
                              std::vector<h13::LinkedLayer> *layout);
 void fuseRelu(h13::Program &program);
+/// The 128-byte NE activation table of clip(lo, hi) (fp16 bits; ReLU6 is
+/// clip(0, 6)): piecewise linear, identity between the bounds.
+std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi);
+/// Re-encodes a standalone H17 fp16 conv with clip(lo, hi) fused: the table
+/// goes in front of each kernel chunk of `program`, and `layer` (the
+/// program's layer, also used by linked chains) gains the table and the
+/// larger chunk sizes.
+h13::Program fuseClipLut(Generation generation, const h13::Program &program,
+                         Layer &layer, std::uint16_t lo, std::uint16_t hi);
+
+/// Empty when peBinaryTask covers the shape: H17, W <= 256 (one strip) and
+/// the full-height L2 staging of both sources and the result within 2 MiB.
+std::string peBinaryRefusal(Generation generation, h13::ElementwiseShape shape);
+/// One PE task. The source 1/2 and result bases are BAR-relocated (slots of
+/// surfaces 5, 6 and 4 in a standalone program); taskId fills the
+/// dependency words, as in a chain.
+Task peBinaryTask(Generation generation, PeBinaryOp op, h13::ElementwiseShape shape,
+                  unsigned taskId = 0);
+/// Standalone program: inputs 5 (source 1) and 6 (source 2), output 4.
+h13::Program encodePeBinary(Generation generation, PeBinaryOp op,
+                            h13::ElementwiseShape shape);
+
+/// Empty when encodePool covers the pool; *outH/*outW get the result size.
+std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape,
+                        std::uint32_t *outH = nullptr, std::uint32_t *outW = nullptr);
+/// Standalone program: input 5, output 4.
+h13::Program encodePool(Generation generation, PoolOp op, const PoolShape &shape);
+/// Empty when encodeClassifier covers the conv: H17, dense 1x1 on a 1x1
+/// surface, Cin 1024, Cout 1000 or 1024.
+std::string classifierRefusal(Generation generation, ConvShape shape);
+/// Output-channel widths of the classifier's NE tasks, in order.
+std::vector<std::uint32_t> classifierSliceWidths(Generation generation, ConvShape shape);
+/// The sliced classifier as a layer of a linked chain after a pool. The
+/// returned program only carries the kernel section and surfaces for the
+/// linker; it is not dispatchable on its own.
+h13::Program encodeClassifier(Generation generation, ConvShape shape,
+                              const std::uint8_t *weights, std::size_t weightBytes,
+                              const std::uint8_t *bias, std::size_t biasBytes,
+                              Layer *layer = nullptr);
 }
