@@ -1655,9 +1655,11 @@ ResNet50Program encodeResNet50(
 }
 namespace {
 Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
-Task poolChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
-Task poolMiddleTask(Generation gen, const Layer &layer, unsigned taskId, U32 sourceOffset,
-                    U32 resultOffset);
+std::vector<Task> poolChainTailTasks(Generation gen, const Layer &layer, unsigned firstTaskId,
+                                     U32 scratchOffset);
+std::vector<Task> poolMiddleTasks(Generation gen, const Layer &layer, unsigned firstTaskId,
+                                  U32 sourceOffset, U32 resultOffset);
+std::vector<U32> poolChannelSlices(Generation gen, PoolOp op, const PoolShape &shape);
 Task classifierTask(U32 cin, U32 width, U32 first, bool bias, unsigned j, unsigned total,
                     U32 sourceSlot, U32 sourceOffset, U32 kernelBase, bool waitPe);
 std::array<U32,16> classifierSlotBytes(U32 cin, U32 width, bool bias);
@@ -1665,7 +1667,9 @@ std::array<U32,16> classifierSlotBytes(U32 cin, U32 width, bool bias);
 static unsigned dramChainTaskCount(Generation gen, const std::vector<Layer> &layers) {
     unsigned n=0;
     for (const auto &l:layers)
-        n+=l.classifier ? unsigned(classifierSliceWidths(gen,l.shape).size()) : 1u;
+        n+=l.classifier ? unsigned(classifierSliceWidths(gen,l.shape).size())
+         : l.pool.enabled ? unsigned(poolChannelSlices(gen,l.pool.op,l.pool.shape).size())
+         : 1u;
     return n;
 }
 Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
@@ -1715,18 +1719,25 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
     Description out;
     out.stream=streamPrologue(gen);
     U32 kernelBase=0;
+    unsigned nextTaskId=0;
     for (unsigned i=0;i<count;++i) {
         const auto s=layers[i].shape;
         const bool first=i==0,last=i+1==count;
         // Pooled head: the pool reads the previous result and writes the
         // other region; every classifier slice reads that region (shared
         // endpoint) and writes its channel range of the output surface.
-        // Only the classifier expands, so the prefix keeps ID == position.
+        // Multi-pass PE reductions with C > 384 and sliced classifiers can
+        // expand to multiple physical tasks, so track nextTaskId explicitly
+        // while keeping scratch region parity by layer position.
         if (layers[i].pool.enabled && !last) {
-            Task t=poolMiddleTask(gen,layers[i],i,((i-1)%2)*scratchRegionBytes,(i%2)*scratchRegionBytes);
-            out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
-            out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
-            out.tasks.push_back(std::move(t));
+            auto tasks=poolMiddleTasks(gen,layers[i],nextTaskId,
+                                       ((i-1)%2)*scratchRegionBytes,(i%2)*scratchRegionBytes);
+            nextTaskId+=unsigned(tasks.size());
+            for (auto &t:tasks) {
+                out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+                out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+                out.tasks.push_back(std::move(t));
+            }
             continue;
         }
         if (layers[i].classifier) {
@@ -1734,7 +1745,7 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             U32 firstOutput=0;
             for (std::size_t k=0;k<widths.size();++k) {
                 Task t=classifierTask(s.input.channels,widths[k],firstOutput,s.bias,
-                                      unsigned(i+k),physical,3,((i-1)%2)*scratchRegionBytes,
+                                      nextTaskId++,physical,3,((i-1)%2)*scratchRegionBytes,
                                       kernelBase,true);
                 out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
                 out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
@@ -1745,42 +1756,52 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             }
             continue;
         }
-        if (layers[i].pe.enabled || layers[i].pool.enabled) {
-            Task t=layers[i].pe.enabled ? peChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes)
-                                        : poolChainTail(gen,layers[i],i,((i-1)%2)*scratchRegionBytes);
+        if (layers[i].pe.enabled) {
+            Task t=peChainTail(gen,layers[i],nextTaskId++,((i-1)%2)*scratchRegionBytes);
             out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
             out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
             out.tasks.push_back(std::move(t));
             continue;
         }
+        if (layers[i].pool.enabled) {
+            auto tasks=poolChainTailTasks(gen,layers[i],nextTaskId,((i-1)%2)*scratchRegionBytes);
+            nextTaskId+=unsigned(tasks.size());
+            for (auto &t:tasks) {
+                out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+                out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+                out.tasks.push_back(std::move(t));
+            }
+            continue;
+        }
         // Each task keeps its measured standalone form (dense kernels) and
         // gains the chain's ID, header and DRAM edge fields (r2, DRAM chain).
+        const unsigned tid=nextTaskId++;
         Task t=task(gen,layers[i],true,0,1,0,0,kernelBase,0,0);
         auto &r=t.registers;
-        t.header={i,0,(first ? 0x68u : 0u) | (last ? 0x04000000u : 0u),0,
+        t.header={tid,0,(first ? 0x68u : 0u) | (last ? 0x04000000u : 0u),0,
                   first ? kDispatchLimitFirst : (last ? kDispatchLimitFinal :
                       (h17 ? kDispatchLimitMiddleH17 : kDispatchLimitMiddleH16G)),
                   0,0,last ? 0u : 0x1fffffffu,last ? 0x00050009u : 0x00050001u};
         // Keep KernelDMA's sparse bit from task(): stride-2 coefficients stay
         // sparse in the chain (same rule as linkMobileNetL2).
-        r[0x5500]=(i+1)<<16 | (last ? 0x2c0 : 0x240) | (r[0x5500] & 0x20);
-        for (unsigned k=0;k<16;++k) r[0x5520+4*k]=i<<16 | 0x21;
+        r[0x5500]=(tid+1)<<16 | (last ? 0x2c0 : 0x240) | (r[0x5500] & 0x20);
+        for (unsigned k=0;k<16;++k) r[0x5520+4*k]=tid<<16 | 0x21;
         const U32 region=scratchRegionBytes;
         if (!first) {
             const U32 low=form==DramEdgeForm::Measured ? 0x41 : 0x21;
-            r[0x4d00]=(form==DramEdgeForm::None ? 0u : 0x20000000u) | i<<16 | low;
+            r[0x4d00]=(form==DramEdgeForm::None ? 0u : 0x20000000u) | tid<<16 | low;
             if (form==DramEdgeForm::Measured) r[0x4d08]=0x4e;
             r[0x4d10]=((i-1)%2)*region;
             t.sourceSlotFlags=0x21800000;
         }
-        r[0x5100]=(r[0x5100]&0xff00ffffu) | i<<16;
+        r[0x5100]=(r[0x5100]&0xff00ffffu) | tid<<16;
         if (!last) {
             if (form!=DramEdgeForm::None) r[0x5100]=(r[0x5100]&~0xffu) | (h17 ? 0xe1 : 0xf1);
             r[0x5108]=(i%2)*region;
             t.resultSlotFlags=0x21800000;
             for (U32 a:{0x5900u,0x5904u,0x5908u,0x5918u,0x5928u,0x592cu}) r.erase(a);
         } else {
-            r[0x5908]=i<<16 | 0xe0;
+            r[0x5908]=tid<<16 | 0xe0;
         }
         pack(t);
         out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
@@ -2658,24 +2679,35 @@ U64 poolStripPx(const PoolAxis &w, U64 strip) {
     const U64 right=sub0(w.k,w.before)>w.sEff ? std::max(l,sub0(32,left)) : 0;
     return std::min(r,tin+left+right);
 }
+// Multi-pass PE reduction (0x003c = 0x50, H > 1 or W > stripW) stores
+// per-channel partial sums in a 384-channel SRAM; wider channel counts are
+// split across sequential <= 384-channel PE reduction tasks.
+constexpr U32 kMaxMultiPassPeReduceChannels = 384;
 struct PoolPlan { U64 k=0,tile=0,source=0,result=0; bool direct=true; };
 // Source at L2 offset 0, result right after it; both within 2 MiB.
 // tryTile(th) gives {source bytes, result bytes}; tiles go full height
 // first, then a binary search for the largest fit. Fewest strips win, then
 // direct, then the largest strip area, then the narrower strip.
 template <class Sizes>
-bool choosePoolPlan(U64 height, U64 alignedWidth, bool window, const Sizes &sizes, PoolPlan &best) {
+bool choosePoolPlan(U64 height, U64 width, U64 alignedWidth, bool window, U64 channels,
+                    bool sliced, const Sizes &sizes, PoolPlan &best) {
     bool found=false; U64 bestStrips=0,bestArea=0,bestStrip=0;
     for (U64 k=9; k>=5; --k) {
         const U64 strip=U64(1)<<k;
+        if (!window && channels>kMaxMultiPassPeReduceChannels && (height>1 || width>strip))
+            continue;
         const auto fits=[&](U64 th) {
             const auto [source,result]=sizes(k,th);
             const U64 s=alignUp(source,64), r=alignUp(result,64);
             return s+r<=0x200000;
         };
+        // Sliced PE reductions keep peTile.m == 0 (k == 9 or tile == 1) and
+        // tile == 1 whenever W > stripW so multi-tile accumulation stays row-major;
+        // unsliced C <= 384 retains the existing planner for byte-identical HWX.
+        const U64 maxH=(!window && sliced && (k!=9 || width>strip)) ? 1 : height;
         U64 tile=0;
-        if (fits(height)) tile=height;
-        else for (U64 lo=1,hi=height-1; height>1 && lo<=hi;) {
+        if (fits(maxH)) tile=maxH;
+        else for (U64 lo=1,hi=maxH-1; maxH>1 && lo<=hi;) {
             const U64 mid=(lo+hi)/2;
             if (fits(mid)) { tile=mid; lo=mid+1; } else { if (!mid) break; hi=mid-1; }
         }
@@ -2701,7 +2733,7 @@ bool choosePoolPlan(U64 height, U64 alignedWidth, bool window, const Sizes &size
 struct PoolPlanFull {
     bool reduce=false; PoolAxis h,w; PoolPlan plan; U64 row=0,rowBytes=0;
 };
-std::string poolPlanFor(Generation gen, PoolOp op, const PoolShape &s, PoolPlanFull &f) {
+std::string poolValidate(Generation gen, PoolOp op, const PoolShape &s, PoolPlanFull &f) {
     if (gen!=Generation::H17) return "PE pooling is encoded for H17 only";
     if (!s.channels || s.channels>0xffff) return "pool channels must be 1..65535";
     if (op==PoolOp::Mean) {
@@ -2725,17 +2757,21 @@ std::string poolPlanFor(Generation gen, PoolOp op, const PoolShape &s, PoolPlanF
                            : alignUp(c*f.h.out*alignUp(2*f.w.out,64),0x4000);
     if (in>(U64(256)<<20) || out>(U64(256)<<20) || in+out>(U64(512)<<20))
         return "pool surfaces exceed the 256 MiB surface or 512 MiB program limit";
+    return {};
+}
+bool poolPlanSingle(const PoolShape &s, PoolPlanFull &f, bool sliced=false) {
+    const U64 c=s.channels;
     bool ok;
     if (f.reduce) {
         const U64 wAligned=alignUp(s.width,8);
-        ok=choosePoolPlan(s.height,wAligned,false,[&](U64 k, U64 th) {
+        ok=choosePoolPlan(s.height,s.width,wAligned,false,c,sliced,[&](U64 k, U64 th) {
             const U64 row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<k,32));
             return std::pair<U64,U64>{th*c*row,2048};
         },f.plan);
         if (ok) f.row=2*std::min<U64>(wAligned,std::max<U64>(U64(1)<<f.plan.k,32));
     } else {
         const U64 owAligned=alignUp(f.w.out,8);
-        ok=choosePoolPlan(f.h.out,owAligned,true,[&](U64 k, U64 th) {
+        ok=choosePoolPlan(f.h.out,f.w.out,owAligned,true,c,false,[&](U64 k, U64 th) {
             const U64 strip=U64(1)<<k, row=2*poolStripPx(f.w,strip);
             const U64 drow=2*std::min<U64>(owAligned,std::max<U64>(strip,32));
             const U64 ring=std::max<U64>(2048,std::min(c*drow*th,4*drow*th));
@@ -2743,15 +2779,43 @@ std::string poolPlanFor(Generation gen, PoolOp op, const PoolShape &s, PoolPlanF
         },f.plan);
         if (ok) f.row=2*poolStripPx(f.w,U64(1)<<f.plan.k);
     }
-    if (!ok) return "no PE pool tiling fits the 2 MiB L2";
-    f.rowBytes=c*f.row;
+    if (ok) f.rowBytes=c*f.row;
+    return ok;
+}
+std::string poolPlanAndSlices(Generation gen, PoolOp op, const PoolShape &s,
+                              PoolPlanFull &f, std::vector<U32> &slices) {
+    slices.clear();
+    if (auto why=poolValidate(gen,op,s,f); !why.empty()) return why;
+    if (poolPlanSingle(s,f)) {
+        slices.push_back(s.channels);
+        return {};
+    }
+    if (!f.reduce || s.channels<=kMaxMultiPassPeReduceChannels)
+        return "no PE pool tiling fits the 2 MiB L2";
+    for (U32 rem=s.channels; rem;) {
+        const U32 chunk=std::min<U32>(kMaxMultiPassPeReduceChannels,rem);
+        slices.push_back(chunk);
+        rem-=chunk;
+    }
+    if (slices.size()>255) return "PE pool channel slices exceed 255 tasks";
+    PoolShape first=s;
+    first.channels=slices.front();
+    if (!poolPlanSingle(first,f,true)) return "no PE pool tiling fits the 2 MiB L2";
     return {};
+}
+std::vector<U32> poolChannelSlices(Generation gen, PoolOp op, const PoolShape &s) {
+    PoolPlanFull f;
+    std::vector<U32> slices;
+    if (auto why=poolPlanAndSlices(gen,op,s,f,slices); !why.empty())
+        throw std::invalid_argument(why);
+    return slices;
 }
 U32 floatBits(float v) { U32 b; std::memcpy(&b,&v,4); return b; }
 }
 std::string poolRefusal(Generation gen, PoolOp op, const PoolShape &s, U32 *outH, U32 *outW) {
     PoolPlanFull f;
-    auto why=poolPlanFor(gen,op,s,f);
+    std::vector<U32> slices;
+    auto why=poolPlanAndSlices(gen,op,s,f,slices);
     if (why.empty()) {
         if (outH) *outH=f.reduce ? 1 : U32(f.h.out);
         if (outW) *outW=f.reduce ? 1 : U32(f.w.out);
@@ -2778,43 +2842,59 @@ void packPlainGreedy(Task &t) {
         i+=n;
     }
 }
-// One PE pool task. Standalone: task 0, input slot 6, output slot 7. As the
-// last task i of a linked DRAM chain (vane 5d9e6f9 Pool.lean/Graph.lean,
-// MIT License, Copyright (c) 2026 Bartosz Nitka): the source is the previous
-// result in scratch (slot 3) with depKind 2 and the task ID, a last-only
-// header, and 0x5908 carries the ID. The standalone port configs stay unless
-// continuationSync asks for vane's later-task form (src1 waits for the NE;
-// no source 2 config). A middle pool (a pooled head that a classifier reads,
-// vane Graph.lean) always takes the later-task ports, a middle header, a
-// scratch result at resultOffset with dependency low byte 0xe1, and neither
-// the kernel-DMA word nor the output stage.
-Task poolTask(Generation gen, PoolOp op, const PoolShape &s, bool chained, unsigned i,
-              U32 scratchOffset, bool continuationSync, bool middle=false,
-              U32 resultOffset=0) {
-    if (middle && !chained) throw std::logic_error("a middle pool is a chained task");
-    if (i>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
+struct PoolTaskPlacement {
+    unsigned taskId=0;
+    bool firstInProgram=true;
+    bool lastInProgram=true;
+    bool sourceInScratch=false;
+    bool resultInScratch=false;
+    U32 sourceOffset=0;
+    U32 resultOffset=0;
+    bool waitNe5=false;
+    bool waitPe22=false;
+    bool legacyStandalonePorts=false;
+    bool srcDepKind2=false;
+};
+// One PE pool task. Standalone single-slice: task 0, input slot 6, output
+// slot 7. Multi-slice PE reductions (C > 384) emit sequential <= 384-channel
+// tasks sharing L2 offset 0, ordered by src1 waitPe22 (bit 22) so both L2
+// staging and downstream DRAM visibility (e.g. a sliced classifier waiting on
+// PE) are strictly serialized. Chained tasks read scratch (slot 3), with slice
+// 0 waiting on NE (waitNe5 + depKind 2) and writing output (slot 7) or scratch
+// (slot 3, low byte 0xe1) for a middle pool.
+Task poolTask(Generation gen, PoolOp op, const PoolShape &s, const PoolTaskPlacement &place) {
+    if (place.taskId>0xff) throw std::invalid_argument("PE task ID exceeds the 8-bit dependency field");
     PoolPlanFull f;
-    if (auto why=poolPlanFor(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
+    if (auto why=poolValidate(gen,op,s,f); !why.empty()) throw std::invalid_argument(why);
+    if (!poolPlanSingle(s,f)) throw std::invalid_argument("no PE pool tiling fits the 2 MiB L2");
     const U32 c=s.channels, k=U32(f.plan.k), tile=U32(f.plan.tile);
-    const U32 m=std::min<U32>(9-k,ceilLog2(tile));
+    const U32 m=f.reduce ? 0u : std::min<U32>(9-k,ceilLog2(tile));
     const U32 row=U32(f.row), u=U32(f.rowBytes);
     const U32 dmaRow=U32(alignUp(2*U64(s.width),64));
     Task t;
-    t.header=middle ? std::array<U32,9>{i,0,0,0,kDispatchLimitMiddleH17,0,0,0,1}
-           : chained ? std::array<U32,9>{i,0,0x04000000,0,kDispatchLimitFinal,0,0,0,9}
-                     : std::array<U32,9>{0,0,0x04000068,0,kDispatchLimitFirst,0,0,0,9};
+    t.header={place.taskId,0,
+              (place.firstInProgram ? 0x68u : 0u) | (place.lastInProgram ? 0x04000000u : 0u),
+              0,
+              place.firstInProgram ? kDispatchLimitFirst
+                  : (place.lastInProgram ? kDispatchLimitFinal : kDispatchLimitMiddleH17),
+              0,0,0,place.lastInProgram ? 9u : 1u};
     auto &r=t.registers;
     const bool max=op==PoolOp::Max;
     r[0x0024]=1; r[0x0034]=tile; r[0x0044]=m<<4 | k; r[0x004c]=0;
-    if (chained && (continuationSync || middle)) { r[0x4104]=0x162; r[0x4148]=0x14a; }
-    else { r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a; }
+    if (place.firstInProgram || place.legacyStandalonePorts) {
+        r[0x4104]=0x500172; r[0x4108]=0x500130; r[0x4148]=0x50017a;
+    } else {
+        r[0x4104]=0x142u | (place.waitNe5 ? 1u<<5 : 0u) | (place.waitPe22 ? 1u<<22 : 0u);
+        r[0x4148]=0x14a;
+    }
     if (max) r[0x4100]=4;
     r[0x4110]=0; r[0x4114]=row; r[0x4118]=u; r[0x411c]=u; r[0x4120]=u;
     r[0x414c]=U32(f.plan.source);
     r[0x4d08]=0xce; r[0x4d68]=0x1002031; r[0x5138]=0x1302031;
-    if (!middle) {
+    if (place.lastInProgram) {
         r[0x5500]=0x80;
-        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=(chained ? i<<16 : 0) | 0xe0; r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=(place.taskId<<16) | 0xe0;
+        r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
     }
     U32 outH=1,outW=1;
     if (f.reduce) {
@@ -2839,37 +2919,77 @@ Task poolTask(Generation gen, PoolOp op, const PoolShape &s, bool chained, unsig
     }
     packPlainGreedy(t);
     // Input base (slot 6, or scratch slot 3 in a chain), its dependency,
-    // output base (slot 7), its dependency.
-    const U32 id=chained ? i<<16 : 0;
-    r[0x4d10]=chained ? scratchOffset : 0; r[0x4d14]=0;
-    r[0x4d00]=(chained ? 0x20000000u : 0u) | id | 0x21;
-    r[0x5108]=middle ? resultOffset : 0; r[0x510c]=0;
-    r[0x5100]=(middle ? 0x10000e1u : 0x1000021u) | id;
-    t.sourceSlotFlags=chained ? taskBar(3) : taskBar(6);
-    t.resultSlotFlags=middle ? taskBar(3) : taskBar(7);
+    // output base (slot 7, or scratch slot 3 for a middle pool), its dependency.
+    const U32 id=place.taskId<<16;
+    r[0x4d10]=place.sourceOffset; r[0x4d14]=0;
+    r[0x4d00]=(place.srcDepKind2 ? 0x20000000u : 0u) | id | 0x21;
+    r[0x5108]=place.resultOffset; r[0x510c]=0;
+    r[0x5100]=(place.resultInScratch ? 0x10000e1u : 0x1000021u) | id;
+    t.sourceSlotFlags=place.sourceInScratch ? taskBar(3) : taskBar(6);
+    t.resultSlotFlags=place.resultInScratch ? taskBar(3) : taskBar(7);
     record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
     record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
     if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
-    t.header[0]=U32(t.bytes.size()/4)<<16 | (chained ? i : 0);
+    t.header[0]=U32(t.bytes.size()/4)<<16 | place.taskId;
     store(t.bytes,0,t.header[0]);
     return t;
 }
-Task poolChainTail(Generation gen, const Layer &l, unsigned i, U32 scratchOffset) {
-    return poolTask(gen,l.pool.op,l.pool.shape,true,i,scratchOffset,l.pool.continuationSync);
+std::vector<Task> poolTasks(Generation gen, PoolOp op, const PoolShape &s, bool chained,
+                            unsigned firstTaskId, U32 scratchOffset, bool continuationSync,
+                            bool middle=false, U32 resultOffset=0) {
+    if (middle && !chained) throw std::logic_error("a middle pool is a chained task");
+    const auto slices=poolChannelSlices(gen,op,s);
+    const U64 inPlane=U64(s.height)*alignUp(2*U64(s.width),64);
+    std::vector<Task> out;
+    out.reserve(slices.size());
+    U64 c0=0;
+    for (std::size_t idx=0; idx<slices.size(); ++idx) {
+        PoolShape slice=s;
+        slice.channels=slices[idx];
+        const U64 srcOff=(chained ? U64(scratchOffset) : 0u)+c0*inPlane;
+        const U64 dstOff=(middle ? U64(resultOffset) : 0u)+c0*64;
+        if (srcOff>0xffffffffu || dstOff>0xffffffffu)
+            throw std::invalid_argument("PE pool slice offset exceeds 32-bit DMA base");
+        PoolTaskPlacement place;
+        place.taskId=firstTaskId+unsigned(idx);
+        place.firstInProgram=!chained && idx==0;
+        place.lastInProgram=!middle && idx+1==slices.size();
+        place.sourceInScratch=chained;
+        place.resultInScratch=middle;
+        place.sourceOffset=U32(srcOff);
+        place.resultOffset=U32(dstOff);
+        place.waitNe5=chained;
+        place.waitPe22=idx>0;
+        place.legacyStandalonePorts=chained && !middle && !continuationSync && slices.size()==1;
+        place.srcDepKind2=chained && idx==0;
+        out.push_back(poolTask(gen,op,slice,place));
+        c0+=slices[idx];
+    }
+    return out;
 }
-Task poolMiddleTask(Generation gen, const Layer &l, unsigned i, U32 sourceOffset, U32 resultOffset) {
-    return poolTask(gen,l.pool.op,l.pool.shape,true,i,sourceOffset,true,true,resultOffset);
+std::vector<Task> poolChainTailTasks(Generation gen, const Layer &l, unsigned firstTaskId,
+                                     U32 scratchOffset) {
+    return poolTasks(gen,l.pool.op,l.pool.shape,true,firstTaskId,scratchOffset,
+                     l.pool.continuationSync,false,0);
+}
+std::vector<Task> poolMiddleTasks(Generation gen, const Layer &l, unsigned firstTaskId,
+                                  U32 sourceOffset, U32 resultOffset) {
+    return poolTasks(gen,l.pool.op,l.pool.shape,true,firstTaskId,sourceOffset,
+                     true,true,resultOffset);
 }
 }
 h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
-    Task t=poolTask(gen,op,s,false,0,0,false);
+    auto tasks=poolTasks(gen,op,s,false,0,0,false);
     U32 outH=1,outW=1;
     poolRefusal(gen,op,s,&outH,&outW);
     const U32 c=s.channels;
     h13::Program p;
     p.task=streamPrologue(gen);
-    p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
-    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    for (const auto &t:tasks) {
+        p.task.resize((p.task.size()+15)&~std::size_t(15),0);
+        p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    }
+    p.firstTaskBytes=p.task.size(); p.taskCount=U32(tasks.size());
     p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
     const auto tensor=[](U32 ch, U32 h, U32 w, U32 index) {
         const std::uint64_t rowBytes=align64(2*w),plane=rowBytes*h;
@@ -3109,7 +3229,7 @@ h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
         // layer is several tasks; it is last, so the edge parity stays by
         // layer position.
         out.constants.insert(out.constants.end(),programs[i].constants.begin(),programs[i].constants.end());
-        const U32 tasks=layers[i].classifier ? programs[i].taskCount : 1u;
+        const U32 tasks=(layers[i].classifier || layers[i].pool.enabled) ? programs[i].taskCount : 1u;
         if (layout) layout->push_back({firstTask,tasks,i!=0,(i-1)%2*region,i+1!=programs.size(),i%2*region});
         firstTask+=tasks;
     }
