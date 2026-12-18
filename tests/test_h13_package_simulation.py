@@ -669,6 +669,28 @@ def check_macos_packing_rule():
     p2 = bytes(inspect_anec.convert_tensor(binding, dense[64*2:100*2], True))
     assert phys[:4096] == p2
     print('OK macOS writePhysical/readPhysical matches inspect_anec.convert_tensor (run_h13.mm writePhysical/readPhysical)')
+    # Check physical offsets independently, including a truncated final row.
+    for dtype, element in [('float16', 2), ('bool', 1)]:
+        for width in (1, 7, 64 // element):
+            count = 2 * width + 1
+            source = bytes((i * 37 + 11) % 256 for i in range(count * element))
+            layout = {'nchw': [1, 1, 3, width, 192, 64], 'dtype': dtype,
+                      'allocationBytes': 256, 'logicalBytes': len(source)}
+            expected = bytearray(256)
+            for i in range(count):
+                offset = i // width * 64 + i % width * element
+                expected[offset:offset + element] = source[i * element:(i + 1) * element]
+            assert inspect_anec.convert_tensor(layout, source, True) == expected
+            assert inspect_anec.convert_tensor(layout, expected, False) == source
+    # The spatial package reader also accepts padding between channel planes.
+    padded = {'nchw': [1, 2, 1, 2, 128, 64], 'logicalBytes': 8, 'allocationBytes': 256}
+    source = bytes(range(8))
+    expected = bytearray(256)
+    expected[:4], expected[128:132] = source[:4], source[4:]
+    assert inspect_anec.convert_tensor(padded, source, True) == expected
+    assert inspect_anec.convert_tensor(padded, expected, False) == source
+    print('OK padded physical rows, channel planes and partial rows')
+
     return []
 
 

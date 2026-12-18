@@ -312,19 +312,21 @@ def _intermediate_buffer(binding, tensors, regions):
     -- so composition goes through dense fp16.
     """
     _, offset, count, _ = inspect_anec.binding_interval(binding, tensors)
-    dense = bytearray(count * 2)
-    covered = [False] * count
+    element_size = 1 if binding.get("dtype") == "bool" else 2
+    dense = bytearray(count * element_size)
+    covered = bytearray(count)
     for produced_binding, data in regions:
         _, produced_offset, produced_count, _ = \
             inspect_anec.binding_interval(produced_binding, tensors)
         produced = inspect_anec.convert_tensor(produced_binding, data, False)
         start = max(offset, produced_offset)
         end = min(offset + count, produced_offset + produced_count)
-        for element in range(start, end):
-            source = (element - produced_offset) * 2
-            destination = (element - offset) * 2
-            dense[destination:destination + 2] = produced[source:source + 2]
-            covered[element - offset] = True
+        if end > start:
+            length = (end - start) * element_size
+            source = (start - produced_offset) * element_size
+            destination = (start - offset) * element_size
+            dense[destination:destination + length] = produced[source:source + length]
+            covered[start - offset:end - offset] = bytes([1]) * (end - start)
     if not all(covered):
         raise ValueError(f"intermediate {binding['name']} lacks a produced logical range")
     return bytes(inspect_anec.convert_tensor(binding, bytes(dense), True))
@@ -337,12 +339,13 @@ def _unpack_outputs(manifest, regions, names):
         target = tensors[name].get("aliasOf", name)
         target_tensor = tensors[target]
         result = bytearray(target_tensor["logicalBytes"])
-        written = [False] * (target_tensor["logicalBytes"] // 2)
+        element_size = 1 if target_tensor.get("dtype") == "bool" else 2
+        written = bytearray(len(result) // element_size)
         for binding, data in regions.get(target, []):
             _, offset, count, _ = inspect_anec.binding_interval(binding, tensors)
             values = inspect_anec.convert_tensor(binding, data, False)
-            result[offset * 2:(offset + count) * 2] = values
-            written[offset:offset + count] = [True] * count
+            result[offset * element_size:(offset + count) * element_size] = values
+            written[offset:offset + count] = bytes([1]) * count
         if not all(written):
             raise ValueError(f"output {name} lacks a produced logical range")
         dense[name] = bytes(result)

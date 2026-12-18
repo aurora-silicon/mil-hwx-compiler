@@ -689,6 +689,35 @@ def test_cli_refuses_native_timing_flags_on_dry_run():
     assert "require --benchmark-json" in run.stderr
 
 
+def test_sliced_boolean_transfers():
+    source = bytes([0, 1, 1, 0, 1, 0])
+    tensors = {"mask": {"shape": [6], "dtype": "bool", "logicalBytes": len(source)}}
+
+    def binding(offset, count):
+        return {"name": "mask", "dtype": "bool", "logicalBytes": count,
+                "allocationBytes": 256, "nchw": [1, 1, 4, 1, 256, 64],
+                "slice": {"tensor": "mask", "elementOffset": offset,
+                          "elementCount": count, "physicalElements": 4}}
+
+    regions = []
+    for offset in (0, 2, 4):
+        part = binding(offset, 2)
+        packed = h13_run_linux._runtime_buffer(source, part, tensors)
+        assert packed[0:65:64] == source[offset:offset + 2]
+        regions.append((part, packed))
+    result = h13_run_linux._unpack_outputs({"tensors": tensors}, {"mask": regions}, ["mask"])
+    assert result["mask"] == source
+    middle = binding(1, 3)
+    physical = h13_run_linux._intermediate_buffer(middle, tensors, regions)
+    assert physical[0:129:64] == source[1:4]
+    try:
+        h13_run_linux._intermediate_buffer(middle, tensors, regions[:1])
+    except ValueError as error:
+        assert "lacks a produced logical range" in str(error)
+    else:
+        raise AssertionError("missing bool elements went undetected")
+
+
 def main():
     tests = [value for name, value in sorted(globals().items())
              if name.startswith("test_") and callable(value)]
