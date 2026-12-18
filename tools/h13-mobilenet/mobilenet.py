@@ -14,7 +14,7 @@ stride-2 1x1 layer samples. So the chain below is exactly the TF network:
     holds the stem taps in a 2x2 window;
   - each depthwise s2 layer runs at stride 1 and the stride moves onto the
     following 1x1 layer (128 output channels per task above 128 outputs);
-  - the classifier (1x1 conv, 1024 -> 1001 logits, zero-padded to 1024) runs
+  - the classifier (1x1 conv, up to 1024 logits, zero-padded to 1024) runs
     on the ANE at 7x7 before the average pool; pooling commutes with it, so
     the host only averages 49 positions per logit (or --head cpu leaves the
     pool and classifier to the host).
@@ -22,6 +22,7 @@ stride-2 1x1 layer samples. So the chain below is exactly the TF network:
 Without --weights the weights are random (He-scaled), for timing.
 """
 import argparse, os, shutil, sys
+from pathlib import Path
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from chain import conv_mil, compile_chain, save_params   # noqa: E402
@@ -72,16 +73,26 @@ def random_tf_weights(seed=0):
         ws.append(dict(w=w.astype(np.float32), b=b.astype(np.float32)))
     return ws
 
+def padded_classifier(classifier):
+    w, b = classifier['w'], classifier['b']
+    if b.ndim != 1 or not 1 <= b.size <= 1024 or w.shape != (b.size, 1024, 1, 1):
+        raise ValueError('expected 1..1024 classifier rows with 1024 inputs and one bias per row')
+    weights = np.zeros((1024, 1024, 1, 1), np.float16)
+    biases = np.zeros(1024, np.float16)
+    weights[:b.size] = w
+    biases[:b.size] = b
+    return dict(w=weights, b=biases)
+
+def write_class_count(linked, count):
+    (Path(linked) / 'class-count').write_text(f'{count}\n')
+
 def to_ane_params(tfw, head='ane', frame='mirrored'):
     """TF-frame float weights -> the mirrored-frame fp16 chain parameters."""
     if frame == 'native':
         params = [dict(w=np.ascontiguousarray(P['w']).astype(np.float16),
                        b=P['b'].astype(np.float16)) for P in tfw[:27]]
         if head == 'ane':
-            w = np.zeros((1024, 1024, 1, 1), np.float32)
-            b = np.zeros(1024, np.float32)
-            w[:1001] = tfw[27]['w']; b[:1001] = tfw[27]['b']
-            params.append(dict(w=w.astype(np.float16), b=b.astype(np.float16)))
+            params.append(padded_classifier(tfw[27]))
         return params
     params = []
     # Stem: out[o, k, l] = sum_{c,dy,dx} w[o,c,dy,dx] x[c, 2k+dy-?, ...] in the
@@ -104,9 +115,7 @@ def to_ane_params(tfw, head='ane', frame='mirrored'):
             w = w[:, :, ::-1, ::-1]
         params.append(dict(w=np.ascontiguousarray(w).astype(np.float16), b=tfw[i]['b'].astype(np.float16)))
     if head == 'ane':
-        w = np.zeros((1024, 1024, 1, 1), np.float32); b = np.zeros(1024, np.float32)
-        w[:1001] = tfw[27]['w']; b[:1001] = tfw[27]['b']
-        params.append(dict(w=w.astype(np.float16), b=b.astype(np.float16)))
+        params.append(padded_classifier(tfw[27]))
     return params
 
 def preprocess(img, frame='mirrored'):
@@ -122,7 +131,7 @@ def preprocess(img, frame='mirrored'):
     return s.astype(np.float16)
 
 def tf_reference(img, tfw, relu6=True):
-    """float64 TF-frame MobileNetV1 (SAME padding) -> 1001 logits."""
+    """float64 TF-frame MobileNetV1 (SAME padding) -> class logits."""
     x = img.astype(np.float64)
     act = (lambda v: np.clip(v, 0, 6)) if relu6 else (lambda v: np.maximum(v, 0))
     for (kind, ci, co, s), P in zip(tf_layers(), tfw):
@@ -173,6 +182,8 @@ if __name__ == '__main__':
              **{f'b{i}': P['b'] for i, P in enumerate(tfw)})
     default_schedule = 'linked-ring' if a.frame == 'native' else 'linked'
     m = compile_chain(milc, mil, os.path.join(a.out, 'src'), os.path.join(a.out, 'linked'), os.environ.get('LINKED_SCHEDULE', default_schedule))
+    if a.head == 'ane':
+        write_class_count(Path(a.out) / 'linked', tfw[27]['b'].size)
     msg = (f"{a.out}: {len(layers)} layers, linked {m['programs'][0]['taskDescriptors']} tasks, "
            f"{m['programs'][0]['bytes']} bytes, scratch {m['scratch']['bytes']}")
     if a.frame != 'native' and not a.no_perop:
