@@ -13,7 +13,7 @@ static void printUsage(const char *program) {
     fprintf(stderr,
         "usage: %s --mil FILE --model-root DIR "
         "--output DIR [--target H16G|H13|H14|H17|H18] [--format anec|hwx] "
-        "[--schedule per-op|chain|spatial|linked|linked-l2|linked-ring|linked-l2-schedule|linked-l2-header|linked-l2-prefix-{1,2,4,8,26}|linked-l2-baseline-spill|linked-l2-hybrid-{legacy-terminal,linear-kernel,sentinel-geometry}] "
+        "[--schedule per-op|chain|spatial|spatial-packed|linked|linked-l2|linked-ring|linked-l2-schedule|linked-l2-header|linked-l2-prefix-{1,2,4,8,26}|linked-l2-baseline-spill|linked-l2-hybrid-{legacy-terminal,linear-kernel,sentinel-geometry}] "
         "[--h14-research-compact-task-minimum-bytes 0|128|256|312]\n", program);
 }
 
@@ -113,9 +113,10 @@ int main(int argc, const char *argv[]) {
             NSError *error = nil;
             NSURL *root = [NSURL fileURLWithPath:modelRoot isDirectory:YES];
             NSURL *outputURL = [NSURL fileURLWithPath:output isDirectory:YES];
-            BOOL success = [schedule isEqualToString:@"spatial"]
+            BOOL packedMean = [schedule isEqualToString:@"spatial-packed"];
+            BOOL success = ([schedule isEqualToString:@"spatial"] || packedMean)
                 ? [ANESpatialCompiler compileMILData:milData modelRoot:root
-                    target:target format:format outputDirectory:outputURL
+                    target:target format:format packedMean:packedMean outputDirectory:outputURL
                     diagnostics:diagnostics error:&error]
                 : formulaH16
                 ? [ANEH13Compiler compileConvMILData:milData modelRoot:root

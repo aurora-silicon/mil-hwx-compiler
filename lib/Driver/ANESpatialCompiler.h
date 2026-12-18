@@ -11,4 +11,12 @@
        outputDirectory:(NSURL *)directory
            diagnostics:(ANEDiagnosticEngine *)diagnostics
                  error:(NSError **)error;
++ (BOOL)compileMILData:(NSData *)milData
+             modelRoot:(NSURL *)modelRoot
+                target:(NSString *)target
+                format:(NSString *)format
+            packedMean:(BOOL)packedMean
+       outputDirectory:(NSURL *)directory
+           diagnostics:(ANEDiagnosticEngine *)diagnostics
+                 error:(NSError **)error;
 @end

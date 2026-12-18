@@ -115,7 +115,7 @@ H16G is the default target, so the flag is optional there.
 ```text
 usage: mil-hwxc --mil FILE --model-root DIR --output DIR
                 [--target H16G|H13|H14|H17|H18] [--format anec|hwx]
-                [--schedule per-op|chain|spatial|linked|linked-l2|linked-l2-schedule|linked-l2-header|linked-l2-prefix-{1,2,4,8,26}|linked-l2-baseline-spill]
+                [--schedule per-op|chain|spatial|spatial-packed|linked|linked-l2|linked-l2-schedule|linked-l2-header|linked-l2-prefix-{1,2,4,8,26}|linked-l2-baseline-spill]
 ```
 
 `--target` picks the backend.
@@ -140,7 +140,8 @@ A runner can drive the package without parsing programs.
 For H13/H14 full-frame convolution, nearest/bilinear resize, concat and the
 MobileNetV1 head, select `--schedule spatial`. This emits the separate
 [spatial dispatch contract](docs/spatial-dispatch.md), with reusable ANEC
-kernels and bounded loops. `tools/spatial_package.py` validates and simulates
+kernels and bounded loops. Select `--schedule spatial-packed` for the v2 contract
+that batches global mean reductions across feature channels. `tools/spatial_package.py` validates and simulates
 these packages without a device; original per-op/chain readers retain their
 existing contracts. Spatial arithmetic uses fp16 dispatch boundaries and is
 checked against CPU references with explicit tolerances.
