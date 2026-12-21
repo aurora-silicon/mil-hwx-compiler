@@ -38,7 +38,11 @@ def main():
              np.random.default_rng(args.seed).uniform(-1, 1, (3, 224, 224)))
     if image.shape != (3, 224, 224) or not np.isfinite(image).all():
         raise SystemExit('input must be finite [3,224,224]')
-    x = preprocess(image)
+    shape = tuple(p['inputs'][0]['nchw'][1:4])
+    frames = {(3, 224, 224): 'native', (16, 112, 112): 'mirrored'}
+    if shape not in frames:
+        raise SystemExit(f'unsupported MobileNet input shape {shape}')
+    x = preprocess(image, frames[shape])
     with tempfile.TemporaryDirectory(prefix='h14-mobilenet-') as tmp:
         inp, out = Path(tmp) / 'input.bin', Path(tmp) / 'output.bin'
         inp.write_bytes(pack(x, p['inputs'][0]['nchw'], p['inputs'][0]['allocationBytes']))
@@ -67,7 +71,12 @@ def main():
             agreement = float(np.mean(actual.view(np.uint16) == linked.view(np.uint16)))
     if not np.isfinite(y).all():
         raise SystemExit('nonfinite output')
-    logits = y.mean(axis=(1, 2))[:1001]
+    # Older, linked-only kits used the original 1001-class model.
+    count_file = package / 'linked/class-count'
+    class_count = int(count_file.read_text()) if count_file.exists() else 1001
+    if not 1 <= class_count <= y.shape[0]:
+        raise SystemExit(f'invalid classifier width {class_count}')
+    logits = y.mean(axis=(1, 2))[:class_count]
     report = dict(runtime=json.loads(run.stdout.strip().splitlines()[-1]),
                   top5=np.argsort(-logits)[:5].tolist(), finite=True)
     if agreement is not None:
@@ -76,7 +85,7 @@ def main():
         layers, params, _ = load_params(package / 'params.npz')
         ref = chain_ref(x, layers, params)[-1]
         report['relative_l2'] = float(np.linalg.norm(y - ref) / max(np.linalg.norm(ref), 1e-30))
-        report['reference_top1'] = int(ref.mean(axis=(1, 2))[:1001].argmax())
+        report['reference_top1'] = int(ref.mean(axis=(1, 2))[:class_count].argmax())
     print(json.dumps(report))
     if agreement is not None and agreement != 1.0:
         raise SystemExit('cold linked output differs from per-layer output')

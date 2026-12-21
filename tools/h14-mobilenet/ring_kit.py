@@ -77,7 +77,7 @@ def write_hash_list(path, root, programs):
     path.write_text('\n'.join(lines) + '\n')
 
 
-def prefixes(root, layers, params, count, compiler):
+def prefixes(root, layers, params, count, compiler, classes):
     for prefix in range(1, len(layers) + 1):
         case = root / f'p{prefix:02d}'
         mil, _, _ = conv_mil(layers[:prefix], (3, 224, 224), case / 'src',
@@ -86,6 +86,8 @@ def prefixes(root, layers, params, count, compiler):
                     (3, 224, 224))
         compile_chain(compiler, mil, case / 'src', case / 'linked',
                       'linked-ring')
+        if prefix == len(layers):
+            M.write_class_count(case / 'linked', classes)
     rng = np.random.default_rng(5983)
     inputs = [rng.uniform(-1, 1, (3, 224, 224)).astype(np.float16)
               for _ in range(count)]
@@ -165,6 +167,7 @@ def main():
     relu6 = M.ane_layers('ane', 'native', relu6=True)
     params = M.to_ane_params(weights, 'ane', 'native')
 
+    classes = weights[-1]['b'].size
     for name, layers in (('full-relu', relu), ('full-relu6', relu6)):
         case = out / name
         mil, _, _ = conv_mil(layers, (3, 224, 224), case / 'src',
@@ -172,10 +175,11 @@ def main():
         save_params(case / 'params.npz', layers, params, (3, 224, 224))
         compile_chain(compiler, mil, case / 'src', case / 'linked',
                       'linked-ring')
+        M.write_class_count(case / 'linked', classes)
         references(case, layers, params, (3, 224, 224), args.refs)
 
-    prefixes(out / 'prefixes', relu, params, args.refs, compiler)
-    prefixes(out / 'prefixes6', relu6, params, args.refs, compiler)
+    prefixes(out / 'prefixes', relu, params, args.refs, compiler, classes)
+    prefixes(out / 'prefixes6', relu6, params, args.refs, compiler, classes)
     for index, spatial in ((3, 112), (7, 56), (11, 28), (23, 14)):
         single(out, f'dw-k3-s2-{spatial}', relu[index], params[index],
                (relu[index]['g'], spatial, spatial), args.refs, compiler)

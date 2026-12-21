@@ -51,7 +51,7 @@ def references(path, layers, params):
              outputs_float64=np.asarray(output[None], dtype=np.float64))
 
 
-def build_case(root, name, source_program, layers, params, compiler):
+def build_case(root, name, source_program, layers, params, compiler, classes):
     case = root / name
     mil, _, _ = conv_mil(layers, (3, 224, 224), case / 'src',
                          weights=params)
@@ -63,6 +63,8 @@ def build_case(root, name, source_program, layers, params, compiler):
         compile_chain(
             compiler, mil, case / 'src', variant / 'linked', 'linked-ring',
             compiler_options=(MINIMUM_OPTION, str(minimum)))
+        if classes is not None:
+            M.write_class_count(variant / 'linked', classes)
         shutil.copy2(case / 'refs.npz', variant / 'refs.npz')
         program = variant / 'linked' / 'program-0.anec'
         failures = overruns(program.read_bytes())
@@ -97,8 +99,9 @@ def main():
             ('prefixes/p04', 'p04', 4),
             ('prefixes/p08', 'p08', 8),
             ('full-relu', 'full-relu', len(layers))):
-        variants.extend(build_case(out, name, source_program,
-                                   layers[:count], params[:count], compiler))
+        classes = weights[-1]['b'].size if count == len(layers) else None
+        variants.extend(build_case(out, name, source_program, layers[:count],
+                                   params[:count], compiler, classes))
 
     full = {entry['paddingMinimumBytes']: entry['taskActualBytes']
             for entry in variants if entry['sourceProgram'] == 'full-relu'}

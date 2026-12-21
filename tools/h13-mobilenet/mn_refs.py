@@ -55,7 +55,7 @@ for i in range(count):
     img = (pattern_image(2000 + i) if i % 4 else smooth_image(1000 + i)).astype(np.float32)
     x = M.preprocess(img, 'native' if inshape == (3, 224, 224) else 'mirrored')
     out = chain_ref(x, layers, params)[-1]
-    logits = out.astype(np.float64).mean(axis=(1, 2))[:1001] if len(layers) == 28 else None
+    logits = out.astype(np.float64).mean(axis=(1, 2))[:tfw[27]['b'].size] if len(layers) == 28 else None
     imgs.append(img); inputs.append(x); lr.append(logits)
     ltf.append(M.tf_reference(img, tfw, relu6=True))
     print(i, 'ref top1', int(np.argmax(logits)), 'tf relu6 top1', int(np.argmax(ltf[-1])), flush=True)
