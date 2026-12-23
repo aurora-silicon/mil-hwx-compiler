@@ -116,6 +116,7 @@ def main():
         linked_chain(root)
         if TARGET == 'H17':
             h17_pe_reduce_slices(root)
+            h17_last_axis_norm(root)
     print(f'{TARGET} conv CLI PASS: {count} kernel packages (dense and sparse), bias, nonuniform weights, '
           f'linked DRAM chain, padding/dilation/schedule/format refusals')
 
@@ -264,6 +265,95 @@ def h17_pe_reduce_slices(root):
     for tid in (4, 5, 6):
         assert int(tasks[tid]['blocks']['0x04d00']['words']['0x04d00'], 16) == (0x20000021 | tid << 16)
         assert int(tasks[tid]['blocks']['0x04100']['words']['0x04104'], 16) == 0x400142
+
+
+def h17_last_axis_norm(root):
+    """softmax and layer_norm over W compile to one task chain whose DMA streams
+    stay inside their surfaces by the bound the Linux driver applies at LOAD."""
+    import struct
+
+    def mil(op, shape, axis=-1, epsilon='fp16(0x1p-17)', extra=''):
+        t = f'tensor<fp16, [{", ".join(map(str, shape))}]>'
+        if op == 'softmax':
+            constants = f'    int32 ax = const()[name = string("ax"), val = int32({axis})];\n'
+            call = 'softmax(axis = ax, x = x)'
+        else:
+            constants = (f'    tensor<int32, [1]> ax = const()[name = string("ax"), val = tensor<int32, [1]>([{axis}])];\n'
+                         f'    {epsilon[:4]} ep = const()[name = string("ep"), val = {epsilon}];\n')
+            call = f'layer_norm(axes = ax, epsilon = ep, x = x{extra})'
+        return ('program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
+                f'  func main<ios18>({t} x) {{\n{constants}'
+                f'    {t} y = {call}[name = string("y")];\n  }} -> (y);\n}}\n')
+
+    # 12x64x64 and 8x32x64 fill their reduced surfaces to the last page byte.
+    for op, shape in (('softmax', (1, 12, 64, 64)), ('softmax', (1, 1, 384, 1024)),
+                      ('softmax', (1, 1, 1, 10)), ('layer_norm', (1, 8, 32, 64)),
+                      ('layer_norm', (1, 1, 197, 192))):
+        name = f'norm-{op}-' + 'x'.join(map(str, shape))
+        result, output = compile_case(root, name, mil(op, shape))
+        assert result.returncode == 0, (name, result.stderr)
+        manifest = json.loads((output / 'manifest.json').read_text())
+        assert manifest['programs'][0]['encoder'] == 'h17-formula-norm', name
+        data = (output / 'program-0.hwx').read_bytes()
+        got = parse_hwx(data, ISA)
+        assert not got['task_decode_errors'], got['task_decode_errors']
+        tasks = [{int(a, 16): int(v, 16) for block in t['blocks'].values()
+                  for a, v in block['words'].items()} for t in got['task_descriptors']]
+        _, c, h, w = shape
+        # 0x4500 of the PE tasks: reducer, square, reciprocal; or the operation.
+        assert [t.get(0x4500) for t in tasks] == (
+            [0x2, 0xc0000, None, 0x1000, 0x80004] if op == 'softmax'
+            else [0x0, 0xc0000, 0x0, 0xc0000, 0x2010, 0x80004]), name
+        surface = (c * h * ((2 * w + 63) & ~63) + 0x3fff) & ~0x3fff
+        scratch = manifest['programs'][0]['scratchBytes']
+        for i, t in enumerate(tasks):
+            for base, dims, config in ((0x4d10, 0x4, 0x4d00), (0x4d28, 0x4, 0x4d04),
+                                       (0x5108, 0x14, 0x5100)):
+                if not t.get(config):
+                    continue
+                counts = [t[dims + 4], t[dims + 8], t.get(dims + 12, 1), t[0x24]]
+                end = t[base] + 2 * t[dims] + sum(
+                    (n - 1) * t.get(base + 8 + 4 * k, 0) for k, n in enumerate(counts))
+                program = (i < 2 and base == 0x4d10) or (i == len(tasks) - 1 and base == 0x5108)
+                assert end <= (surface if program else scratch), (name, i, hex(base), end)
+        if op == 'softmax':
+            table = struct.unpack_from('<43e', kernel_bytes(data))
+            assert table[:3] == (-24, 16, 0) and table[4] == 1 and table[36] == 2, table
+            assert all(abs(v - 2 ** (k / 32)) <= 2 ** -11 for k, v in enumerate(table[4:37]))
+
+    # Direct rounding to fp16 keeps what fp32 loses; a zero is a zero.
+    for name, epsilon, bits in (('fp16', 'fp16(0x1.0000001p-25)', 0x33800000), ('zero', 'fp32(0.0)', None),
+                                ('fp32', 'fp32(0x1p-17)', 0x37000000)):
+        result, output = compile_case(root, f'norm-epsilon-{name}', mil('layer_norm', (1, 1, 1, 2), epsilon=epsilon))
+        assert result.returncode == 0, (name, result.stderr)
+        got = parse_hwx((output / 'program-0.hwx').read_bytes(), ISA)
+        words = got['task_descriptors'][4]['blocks']['0x04500']['words']
+        assert int(words.get('0x0450c', '0'), 16) == (bits or 0), (name, words)
+    # Exactly 256 MiB of scratch still compiles.
+    result, output = compile_case(root, 'norm-scratch-limit', mil('softmax', (1, 32, 32768, 32)))
+    assert result.returncode == 0, result.stderr
+    assert json.loads((output / 'manifest.json').read_text())['programs'][0]['scratchBytes'] == 256 << 20
+
+    gamma = ', gamma = gm'
+    gammas = mil('layer_norm', (1, 1, 4, 8), extra=gamma).replace(
+        '    fp16 ep', '    tensor<fp16, [8]> gm = const()[name = string("gm"), val = tensor<fp16, [8]>'
+        '([1, 1, 1, 1, 1, 1, 1, 1])];\n    fp16 ep', 1)
+    for name, source, diagnostic in (
+            ('axis', mil('softmax', (1, 4, 8, 8), axis=1), 'last axis'),
+            ('channels', mil('softmax', (1, 385, 4, 8)), 'at most 384'),
+            ('rows', mil('softmax', (1, 1, 385, 513)), 'at most 384'),
+            ('gamma', gammas, 'without gamma or beta'),
+            ('epsilon', mil('layer_norm', (1, 1, 4, 8), epsilon='fp16(1e-12)'), 'fp16 range'),
+            # Rounds to 2^-25 as fp32 and then to zero as fp16.
+            ('fp32', mil('layer_norm', (1, 1, 4, 8), epsilon='fp32(0x1.0000001p-25)'), 'fp16 range'),
+            ('underflow', mil('layer_norm', (1, 1, 4, 8), epsilon='fp32(1e-999)'), 'fp16 range'),
+            # The driver takes 256 MiB per segment and 512 MiB per program.
+            ('scratch', mil('softmax', (1, 40, 32768, 32)), '256 MiB'),
+            ('softmax-load', mil('softmax', (1, 64, 32768, 32)), '512 MiB'),
+            ('layer_norm-load', mil('layer_norm', (1, 32, 32767, 64)), '512 MiB')):
+        result, output = compile_case(root, f'refuse-norm-{name}', source)
+        assert result.returncode != 0 and diagnostic in result.stderr, (name, result.stderr)
+        assert not output.exists(), name
 
 
 # The first 16 task-stream bytes: the H16 prologue (u32 1, twelve zero bytes)

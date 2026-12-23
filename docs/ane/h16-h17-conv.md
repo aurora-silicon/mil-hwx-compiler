@@ -188,6 +188,48 @@ H13-relabelled object as an H16/H17 package. Wider decoded schedule/bias/sparse
 and DRAM-edge evidence is needed before full-model loadable packages can be
 emitted.
 
+## H17 softmax and layer_norm over the last axis
+
+Both ops take an fp16 `[1, C, H, W]` input and compile to one program whose
+tasks hand their surfaces over in DRAM scratch:
+
+| Task | softmax | layer_norm |
+| --- | --- | --- |
+| 0 | PE maximum over W | PE mean over W |
+| 1 | PE x - maximum | PE x - mean |
+| 2 | NE exp table | PE mean over W of task 1 |
+| 3 | PE 1 / sum over W | PE task 1 - task 2 |
+| 4 | PE product | PE 1 / sqrt(mean square over W + epsilon) |
+| 5 | | PE product |
+
+Every surface between tasks holds fp16. The mean of the row 2048, 2050 is
+2049, which fp16 cannot hold: an M5 Pro stores 2050, and one subtraction leaves
+-2, 0 and not -1, 1. The second mean and subtraction of `layer_norm` remove
+that error. The differences are fp16 as well: a row that strays more than 65504 from its mean
+overflows.
+
+A PE reduction steps C as channels and H as its batch, or H as channels when
+C is 1. It writes one value per 64-byte row but keeps W as its output width,
+so the Linux driver bounds the last row at `2*W` bytes and the scratch
+reserves that much. The exp table holds 33 samples of `2^u` on [0, 1]; the NE
+scales its input by `1/ln 2`.
+
+Accepted: axis -1 or 3, C 1 to 384, H and W up to 65535 with H at most 384
+when C is 1 and W exceeds 512, one reduction row of all channels within the
+2 MiB L2. The Linux driver loads at most 256 MiB per segment and 512 MiB per
+program. The scratch holds two tensors plus two (softmax) or three
+(`layer_norm`) reduced surfaces of 64 bytes per row, so it is the tighter
+of the two; both are checked. `layer_norm` takes a nonnegative
+`epsilon` and no gamma or beta. An fp32 `epsilon` rounds to fp32 first and
+then to fp16, and a nonzero one that becomes zero is refused.
+
+On an M5 Pro (J714s, Linux), 20 softmax and 23 layer_norm cases ran on
+`/dev/accel/accel0`, each bit-identical over 3 or 5 runs, among them programs
+with 256 MiB of scratch and rows that differ by a few ulps around 30000. The
+largest error against float64 was 2.5e-3 of the row peak for softmax and
+2.4e-3 for layer_norm. Rules and L2 sizes come from aurora-silicon/vane
+`3176eeb` (MIT).
+
 ## Linked programs (DRAM edges)
 
 `--schedule linked` keeps every layer's measured standalone task and links the

@@ -951,8 +951,9 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
             return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                 target:targetName format:format outputDirectory:directory
                 schedule:schedule diagnostics:diagnostics error:error];
-        // Pooling has no decoded H17 template: the formula PE pool task.
-        if (only && [@[@"max_pool", @"avg_pool", @"reduce_mean"]
+        // Pooling, softmax and layer_norm have no decoded H17 template: the
+        // formula PE pool task and the last-axis task chain.
+        if (only && [@[@"max_pool", @"avg_pool", @"reduce_mean", @"softmax", @"layer_norm"]
                         containsObject:only.operationName] &&
             function.returnValues[0] == only.results[0])
             return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot

@@ -26,6 +26,9 @@ struct PoolShape {
     std::uint32_t padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
     bool excludePad = true;  // Average: divide by the real pixels in the window
 };
+/// H17 normalization of [1, C, H, W] over W: softmax, or layer_norm without
+/// gamma and beta.
+enum class LastAxisNorm : std::uint8_t { Softmax, LayerNorm };
 struct Layer {
     ConvShape shape;
     bool relu = false;
@@ -393,6 +396,14 @@ std::string poolRefusal(Generation generation, PoolOp op, const PoolShape &shape
                         std::uint32_t *outH = nullptr, std::uint32_t *outW = nullptr);
 /// Standalone program: input 5, output 4.
 h13::Program encodePool(Generation generation, PoolOp op, const PoolShape &shape);
+/// Empty when encodeLastAxisNorm covers the shape; epsilon is the fp16
+/// layer_norm epsilon (ignored by softmax).
+std::string lastAxisNormRefusal(Generation generation, LastAxisNorm op,
+                                h13::ElementwiseShape shape, std::uint16_t epsilon = 0);
+/// Standalone program of five (softmax) or six (layer_norm) tasks: input 5,
+/// output 4, intermediates in scratch, the softmax exp table as its kernel.
+h13::Program encodeLastAxisNorm(Generation generation, LastAxisNorm op,
+                                h13::ElementwiseShape shape, std::uint16_t epsilon = 0);
 /// Empty when encodeClassifier covers the conv: H17, dense 1x1 on a 1x1
 /// surface, Cin 1024, Cout 1000 or 1024.
 std::string classifierRefusal(Generation generation, ConvShape shape);
