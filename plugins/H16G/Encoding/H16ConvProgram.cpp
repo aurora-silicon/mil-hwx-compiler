@@ -3000,6 +3000,307 @@ h13::Program encodePool(Generation gen, PoolOp op, const PoolShape &s) {
     p.formulaBuilt=true;
     return p;
 }
+// H17 softmax and layer_norm over the last axis, as a chain of whole-tensor
+// tasks that hand their surfaces over in DRAM scratch (BAR 3):
+//   softmax:    max(W) -> x-max -> exp table (NE) -> 1/sum(W) -> product
+//   layer_norm: mean(W) -> x-mean -> mean(W) -> subtract
+//               -> 1/sqrt(mean square(W)+epsilon) -> product
+// A surface holds fp16, so the first mean is rounded: for the row 2048, 2050
+// an M5 Pro stores 2050. The second mean and subtraction remove the error.
+// The PE reduction over W (its batch and channel axes, reducer, pre and post
+// operation, scale and epsilon), the PE width broadcast, the NE table task,
+// the exp table layout, the L2 staging sizes and the dependency words follow
+// aurora-silicon/vane 3176eeb (Vane/Pool.lean, Vane/Pe.lean, Vane/Lut.lean,
+// Vane/Register.lean, Vane/IR/Passes/Decompose.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+namespace {
+constexpr U64 kL2Bytes = 0x200000;
+constexpr U32 kReduceStrip = 512;     // 1 << 9, the widest PE reduction strip
+constexpr U32 kBroadcastStrip = 256;  // 1 << 8, the widest two-source PE strip
+constexpr U32 kTableStrip = 128;      // the NE table task strip
+constexpr U32 kTableResultRing = 512;
+constexpr U32 kTableBytes = 128;
+// What one H17 program may ask of the Linux driver at LOAD.
+constexpr U64 kSegmentLimit = U64(256)<<20;
+constexpr U64 kLoadLimit = U64(512)<<20;
+constexpr U64 kPageBytes = 0x4000;
+enum class WidthReduction { Maximum, InverseSum, Mean, InverseRootMeanSquare };
+// A surface of the chain: its BAR slot, the byte offset there, and the task
+// that writes it (-1 for the program input, which needs no dependency).
+struct ChainSurface { U32 slot=6, offset=0; int producer=-1; };
+struct ChainTask {
+    U32 id=0;
+    bool last=false;
+    bool afterNe=false, afterPe=false; // an earlier task ran on that engine
+    bool batched=false;                // the program's reductions step H as a batch
+};
+U32 chainSourcePort(const ChainTask &p) {
+    if (!p.id) return 0x500172;
+    return 0x142u | (p.afterNe ? 1u<<5 : 0u) | (p.afterPe ? 1u<<22 : 0u);
+}
+U32 chainResultPort(const ChainTask &p) { return p.id ? 0x14a : 0x50017a; }
+U32 chainSourceDependency(const ChainTask &p, const ChainSurface &s) {
+    const U32 own=p.id<<16 | 0x21;
+    if (s.producer<0) return own;
+    const U32 distance=std::min<U32>(15,p.id-1-U32(s.producer));
+    return (p.batched ? 1u : 2u)<<28 | distance<<24 | own;
+}
+U32 surfaceRow(U32 width) { return U32(alignUp(2*U64(width),64)); }
+U32 stagedRow(U32 width, U32 strip) { return U32(2*std::min<U64>(alignUp(width,8),strip)); }
+// Adds what every task of the chain shares and packs the words: the header,
+// the output stage of the last task, and the BAR records.
+void finishChainTask(Task &t, const ChainTask &p, U32 engine, const ChainSurface &source,
+                     const ChainSurface *source2, const ChainSurface &result) {
+    auto &r=t.registers;
+    t.header={p.id,0,(p.id ? 0u : 0x68u) | (p.last ? 0x04000000u : 0u),0,
+              !p.id ? kDispatchLimitFirst : p.last ? kDispatchLimitFinal : kDispatchLimitMiddleH17,
+              0,0,0,engine<<16 | (p.last ? 9u : 1u)};
+    if (p.last) {
+        r[0x5500]=0x80;
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=p.id<<16 | 0xe0;
+        r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    }
+    packPlainGreedy(t);
+    const auto base=[&](U32 address, U32 slot, U32 offset) {
+        r[address]=offset; r[address+4]=0;
+        record(t,{address,address+4},taskBar(slot));
+    };
+    const auto dependency=[&](U32 address, U32 value) {
+        r[address]=value;
+        record(t,{address},taskBar(4));
+    };
+    if (engine) {
+        t.kernelRelocation=t.bytes.size()+4;
+        base(0x5618,8,0);
+    }
+    base(0x4d10,source.slot,source.offset);
+    if (source2) base(0x4d28,source2->slot,source2->offset);
+    base(0x5108,result.slot,result.offset);
+    dependency(0x4d00,chainSourceDependency(p,source));
+    if (source2) dependency(0x4d04,chainSourceDependency(p,*source2));
+    dependency(0x5100,(result.slot==3 ? 0x10000e1u : 0x1000021u) | p.id<<16);
+    if (t.bytes.size()/4>0x7ff) throw std::logic_error("chain task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | p.id;
+    store(t.bytes,0,t.header[0]);
+}
+// The PE steps one axis as channels: C with H as the batch, or H when C is 1.
+U32 reductionChannels(h13::ElementwiseShape s) { return s.channels>1 ? s.channels : s.height; }
+Task widthReductionTask(const ChainTask &p, WidthReduction op, h13::ElementwiseShape s,
+                        std::uint16_t epsilon, const ChainSurface &source,
+                        const ChainSurface &result) {
+    const U32 channels=reductionChannels(s), batch=s.channels>1 ? s.height : 1;
+    const U32 row=stagedRow(s.width,kReduceStrip), rows=channels*row;
+    Task t;
+    auto &r=t.registers;
+    r[0x0004]=s.width; r[0x0008]=1; r[0x000c]=channels; r[0x0010]=1;
+    r[0x0014]=s.width; r[0x0018]=1; r[0x001c]=channels; r[0x0020]=1;
+    r[0x0024]=batch; r[0x0034]=1; r[0x003c]=0x50; r[0x0044]=9; r[0x004c]=0;
+    r[0x4104]=chainSourcePort(p);
+    if (!p.id) r[0x4108]=0x500130;
+    r[0x4110]=0; r[0x4114]=row; r[0x4118]=rows; r[0x411c]=rows; r[0x4120]=rows;
+    r[0x4148]=chainResultPort(p); r[0x414c]=align64(rows);
+    // 0x4500: reducer [1:0] (0 sum, 2 maximum), pre-operation [8:4]
+    // (1 square), post-operation [13:12] (1 reciprocal, 2 reciprocal root).
+    U32 reducer=0, before=0, after=0;
+    switch (op) {
+    case WidthReduction::Maximum: reducer=2; r[0x4100]=4; break;
+    case WidthReduction::InverseSum: after=1; break;
+    case WidthReduction::Mean: break;
+    case WidthReduction::InverseRootMeanSquare:
+        before=1; after=2;
+        if (epsilon) r[0x450c]=floatBits(float(halfValue(epsilon)));
+        break;
+    }
+    r[0x4500]=after<<12 | before<<4 | reducer;
+    if (op==WidthReduction::Mean || op==WidthReduction::InverseRootMeanSquare)
+        r[0x4514]=floatBits(float(1.0/s.width));
+    const U32 sourceRow=surfaceRow(s.width);
+    r[0x4d08]=0xce; r[0x4d68]=0x1002031; r[0x5138]=0x1302031;
+    if (channels>1) {
+        r[0x4d1c]=s.channels>1 ? s.height*sourceRow : sourceRow;
+        r[0x5114]=s.channels>1 ? s.height*64 : 64;
+    }
+    if (batch>1) { r[0x4d24]=sourceRow; r[0x511c]=64; }
+    finishChainTask(t,p,0,source,nullptr,result);
+    return t;
+}
+// The L2 of one tile: both sources, then the direct result ring.
+struct BroadcastStage { U64 source2=0, result=0, end=0; };
+BroadcastStage broadcastStage(h13::ElementwiseShape s, U64 tile) {
+    const U64 row=stagedRow(s.width,kBroadcastStrip), narrow=stagedRow(1,kBroadcastStrip);
+    BroadcastStage g;
+    g.source2=alignUp(tile*s.channels*row,64);
+    g.result=alignUp(g.source2+tile*s.channels*narrow,64);
+    g.end=g.result+alignUp(std::max<U64>(2048,std::min<U32>(s.channels,4)*row*tile),64);
+    return g;
+}
+// source op narrow, where narrow is one value per row (width 1).
+Task widthBroadcastTask(const ChainTask &p, PeBinaryOp op, h13::ElementwiseShape s,
+                        const ChainSurface &source, const ChainSurface &narrow,
+                        const ChainSurface &result) {
+    U32 tile=s.height;
+    while (tile>1 && broadcastStage(s,tile).end>kL2Bytes) --tile;
+    const auto stage=broadcastStage(s,tile);
+    const U32 row=stagedRow(s.width,kBroadcastStrip), rows=s.channels*row;
+    const U32 narrowRow=stagedRow(1,kBroadcastStrip), narrowRows=s.channels*narrowRow;
+    const U32 dmaRow=surfaceRow(s.width);
+    Task t;
+    auto &r=t.registers;
+    r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
+    r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
+    r[0x0024]=1; r[0x0034]=tile; r[0x003c]=0x30; r[0x0044]=8; r[0x004c]=0;
+    if (s.width>1) r[0x0048]=1u<<4; // source 2 repeats over W
+    r[0x4104]=chainSourcePort(p); r[0x4108]=chainSourcePort(p);
+    r[0x4110]=0; r[0x4114]=row; r[0x4118]=rows; r[0x411c]=rows; r[0x4120]=rows;
+    r[0x4124]=U32(stage.source2);
+    r[0x4128]=narrowRow; r[0x412c]=narrowRows; r[0x4130]=narrowRows; r[0x4134]=narrowRows;
+    r[0x4148]=chainResultPort(p); r[0x414c]=U32(stage.result);
+    r[0x4500]=U32(op);
+    r[0x4d08]=0xce; r[0x4d0c]=0xce;
+    r[0x4d68]=0x1002031; r[0x4d6c]=0x1002031; r[0x5138]=0x1302031;
+    if (s.height>1) { r[0x4d18]=dmaRow; r[0x4d30]=64; r[0x5110]=dmaRow; }
+    if (s.channels>1) {
+        r[0x4d1c]=s.height*dmaRow; r[0x4d34]=s.height*64; r[0x5114]=s.height*dmaRow;
+    }
+    finishChainTask(t,p,0,source,&narrow,result);
+    return t;
+}
+// exp(x)=2^(x/ln 2): the NE scales by 1/ln 2, the table holds 33 samples of
+// 2^u for u in [0, 1] and the exponent mode covers [-24, 16).
+std::array<std::uint8_t,kTableBytes> expTable() {
+    std::array<std::uint16_t,64> words{};
+    words[0]=halfBits(-24); words[1]=halfBits(16);
+    words[2]=0; words[3]=0x7c00;
+    for (unsigned i=0;i<33;++i) words[4+i]=halfBits(std::exp2(i/32.0));
+    words[41]=5; words[42]=0x000a;
+    std::array<std::uint8_t,kTableBytes> out{};
+    for (unsigned i=0;i<64;++i) { out[2*i]=std::uint8_t(words[i]); out[2*i+1]=std::uint8_t(words[i]>>8); }
+    return out;
+}
+Task expTask(const ChainTask &p, h13::ElementwiseShape s, const ChainSurface &source,
+             const ChainSurface &result) {
+    const U32 row=stagedRow(s.width,kTableStrip), rows=s.channels*row;
+    const U32 tile=U32(std::min<U64>(s.height,(kL2Bytes-kTableResultRing)/rows));
+    const U32 dmaRow=surfaceRow(s.width);
+    Task t;
+    auto &r=t.registers;
+    r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
+    r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
+    r[0x0024]=1; r[0x0030]=0x14000; r[0x0034]=tile; r[0x003c]=0; r[0x0040]=0; r[0x004c]=0x200000;
+    r[0x4104]=chainSourcePort(p);
+    r[0x4110]=0; r[0x4114]=row; r[0x4118]=rows; r[0x411c]=rows; r[0x4120]=rows;
+    r[0x4148]=chainResultPort(p); r[0x414c]=U32(alignUp(U64(tile)*rows,64));
+    r[0x4900]=0x10082;
+    r[0x4904]=0x103c08 | 1u<<2 | 1u<<17;  // no input shift, table activation
+    r[0x4910]=halfBits(1/std::log(2.0));
+    r[0x4d08]=0xce; r[0x4d18]=dmaRow; r[0x4d1c]=s.height*dmaRow; r[0x4d68]=0x1002031;
+    r[0x5110]=dmaRow; r[0x5114]=s.height*dmaRow; r[0x5138]=0x1302031;
+    r[0x5500]=(p.id+1)<<16 | 0x240;
+    r[0x5610]=p.id<<16 | 0x21; r[0x5614]=kTableBytes;
+    // An NE source DMA waits with dependency kind 1 for the task before it.
+    ChainTask wait=p;
+    wait.batched=true;
+    finishChainTask(t,wait,1,source,nullptr,result);
+    return t;
+}
+// The surfaces of the chain, in pages: a wide one is a whole tensor, a narrow
+// one holds a value per row. Its tasks keep width W and the Linux driver
+// bounds the last row at 2 * W bytes, so it reserves that much.
+struct NormStorage { U64 wide=0, narrow=0, scratch=0, load=0; };
+NormStorage normStorage(LastAxisNorm op, h13::ElementwiseShape s) {
+    const bool softmax=op==LastAxisNorm::Softmax;
+    const U64 rows=U64(s.channels)*s.height, row=surfaceRow(s.width);
+    NormStorage g;
+    g.wide=alignUp(rows*row,kPageBytes);
+    g.narrow=alignUp((rows-1)*64+row,kPageBytes);
+    g.scratch=2*g.wide+(softmax ? 2 : 3)*g.narrow;
+    // Input, output, scratch, two pages of task text and the exp table page.
+    g.load=2*g.wide+g.scratch+(softmax ? 3 : 2)*kPageBytes;
+    return g;
+}
+}
+std::string lastAxisNormRefusal(Generation gen, LastAxisNorm op, h13::ElementwiseShape s,
+                                std::uint16_t epsilon) {
+    if (gen!=Generation::H17) return "the last-axis chain is encoded for H17 only";
+    if (!s.channels || !s.height || !s.width || s.height>0xffff || s.width>0xffff)
+        return "C, H and W must be 1..65535";
+    if (s.channels>kMaxMultiPassPeReduceChannels)
+        return "C must be at most 384";
+    if (s.width>kReduceStrip && reductionChannels(s)>kMaxMultiPassPeReduceChannels)
+        return "H must be at most 384 when C is 1 and W exceeds 512";
+    if (align64(reductionChannels(s)*stagedRow(s.width,kReduceStrip))+U64(2048)>kL2Bytes)
+        return "one reduction row of every channel exceeds the 2 MiB L2";
+    if (op==LastAxisNorm::LayerNorm && (!finiteHalf(epsilon) || epsilon>>15))
+        return "epsilon must be a finite nonnegative fp16 value";
+    const auto storage=normStorage(op,s);
+    if (storage.load>kLoadLimit) return "the program exceeds the 512 MiB the Linux driver loads";
+    if (storage.scratch>kSegmentLimit) return "the scratch exceeds the 256 MiB segment limit of the Linux driver";
+    return {};
+}
+h13::Program encodeLastAxisNorm(Generation gen, LastAxisNorm op, h13::ElementwiseShape s,
+                                std::uint16_t epsilon) {
+    if (auto why=lastAxisNormRefusal(gen,op,s,epsilon); !why.empty()) throw std::invalid_argument(why);
+    const bool softmax=op==LastAxisNorm::Softmax;
+    const auto tensor=[](h13::ElementwiseShape v, U32 index) {
+        const U64 row=surfaceRow(v.width), plane=row*v.height;
+        return h13::TensorLayout{index,{1,v.channels,v.height,v.width,plane,row},
+                                 alignUp(plane*v.channels,kPageBytes)};
+    };
+    h13::Program p;
+    p.inputs={tensor(s,5)}; p.output=tensor(s,4);
+    const auto storage=normStorage(op,s);
+    U64 scratch=0;
+    const auto place=[&](int producer, bool wide) {
+        const ChainSurface out{3,U32(scratch),producer};
+        scratch+=wide ? storage.wide : storage.narrow;
+        return out;
+    };
+    const ChainSurface input{6,0,-1}, output{7,0,-1};
+    const bool batched=s.channels>1 && s.height>1;
+    std::vector<Task> tasks;
+    const auto next=[&] {
+        ChainTask t;
+        t.id=U32(tasks.size()); t.last=t.id+1==(softmax ? 5u : 6u);
+        t.afterPe=t.id>0; t.afterNe=softmax && t.id>2;
+        t.batched=batched;
+        return t;
+    };
+    const auto center=place(0,false);
+    tasks.push_back(widthReductionTask(next(),softmax ? WidthReduction::Maximum : WidthReduction::Mean,
+                                       s,0,input,center));
+    const auto centered=place(1,true);
+    tasks.push_back(widthBroadcastTask(next(),PeBinaryOp::Sub,s,input,center,centered));
+    auto value=centered;
+    if (softmax) {
+        value=place(2,true);
+        tasks.push_back(expTask(next(),s,centered,value));
+        const auto table=expTable();
+        p.constants.assign(table.begin(),table.end());
+    } else {
+        const auto residual=place(2,false);
+        tasks.push_back(widthReductionTask(next(),WidthReduction::Mean,s,0,centered,residual));
+        value=place(3,true);
+        tasks.push_back(widthBroadcastTask(next(),PeBinaryOp::Sub,s,centered,residual,value));
+    }
+    const auto scale=place(int(tasks.size()),false);
+    tasks.push_back(widthReductionTask(next(),softmax ? WidthReduction::InverseSum
+                                                      : WidthReduction::InverseRootMeanSquare,
+                                       s,epsilon,value,scale));
+    tasks.push_back(widthBroadcastTask(next(),PeBinaryOp::Mul,s,value,scale,output));
+    p.task=streamPrologue(gen);
+    for (const auto &t:tasks) {
+        p.task.resize((p.task.size()+15)&~std::size_t(15),0);
+        if (t.kernelRelocation) p.kernelRelocations.push_back(p.task.size()+t.kernelRelocation);
+        p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    }
+    if (scratch!=storage.scratch || p.task.size()>kPageBytes-64)
+        throw std::logic_error("last-axis chain outgrows its storage plan");
+    p.firstTaskBytes=p.task.size(); p.taskCount=U32(tasks.size());
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    p.scratchAllocationBytes=scratch;
+    p.formulaBuilt=true;
+    return p;
+}
 // H17 dense fp16 classifier after a pooled head: a 1x1 conv on a 1x1 surface,
 // split into NE tasks of at most 512 outputs that all read the pooled scratch
 // surface and write disjoint output-channel ranges of the network output.

@@ -4,6 +4,17 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: emit `softmax` and `layer_norm` over the last axis of an fp16
+  `[1, C, H, W]` input as one linked program: five tasks for softmax (row
+  maximum, subtract, exp table, reciprocal row sum, product), six for
+  `layer_norm` without `gamma` or `beta` (row mean, subtract, the same pair
+  again for the part of the mean that fp16 rounds away, reciprocal root of the
+  mean square plus `epsilon`, product). Every register follows from the shape
+  and the exp table is computed. C is 1 to 384, the scratch at most 256 MiB and
+  the loaded program at most 512 MiB; other axes, gamma, beta and larger shapes
+  are refused by name. On an M5 Pro, 43 cases from `1x1x2` to `2x511x65535` ran
+  bit-identical across runs, within 2.5e-3 of the row peak for softmax and
+  2.4e-3 for `layer_norm` against float64.
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a

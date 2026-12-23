@@ -9,6 +9,7 @@
 #include "H13Program.h"
 #include "H16ConvProgram.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1250,6 +1251,8 @@ static BOOL peBinaryPlan(ANEGraphOperation *operation, ane::h16::PeBinaryOp *op,
 }
 
 static BOOL int32Vector(ANEGraphValue *value, NSUInteger count, long long *values);
+static BOOL int32Scalar(ANEGraphValue *value, long long *result);
+static BOOL numberLiteral(ANEGraphArgument *argument, double *value);
 static BOOL constantString(ANEGraphValue *value, NSString **text);
 
 /// H17 single-source PE pooling: max_pool and avg_pool (coremltools
@@ -1356,6 +1359,73 @@ static BOOL exactClipBound(ANEGraphArgument *argument, uint16_t *bits,
     if (exactFP16Attribute(argument, bits, valueOut)) return YES;
     if (!fp16Scalar(argument, bits)) return NO;
     *valueOut = decodedFP16(*bits);
+    return YES;
+}
+
+/// A layer_norm epsilon, an fp16 or fp32 scalar constant or an inline
+/// literal, rounded to its own type and then to fp16. NO when a nonzero
+/// value becomes zero, in fp16 or already as a double.
+static BOOL normEpsilon(ANEGraphArgument *argument, uint16_t *bits) {
+    BOOL single = NO;
+    if (argument.kind == ANEGraphArgumentKindValue) {
+        ANEGraphValue *value = argument.value;
+        if (!value || !constantValue(value) ||
+            value.type.kind != ANEValueTypeKindScalar ||
+            (value.type.elementType != ANEElementTypeFP16 &&
+             value.type.elementType != ANEElementTypeFP32)) return NO;
+        single = value.type.elementType == ANEElementTypeFP32;
+        argument = value.producer.attributes[@"val"];
+    }
+    if (argument.kind == ANEGraphArgumentKindCall && argument.callArguments.count == 1 &&
+        ([argument.calleeName isEqualToString:@"fp16"] ||
+         [argument.calleeName isEqualToString:@"fp32"])) {
+        single = single || [argument.calleeName isEqualToString:@"fp32"];
+        argument = argument.callArguments[0].value;
+    }
+    double value = 0.0;
+    errno = 0;
+    if (!numberLiteral(argument, &value) || value < 0.0 ||
+        (value == 0.0 && errno == ERANGE)) return NO;
+    *bits = fp16Bits(single ? static_cast<float>(value) : value);
+    return (*bits & 0x7c00u) != 0x7c00u && (*bits || value == 0.0);
+}
+
+/// H17 softmax or layer_norm (no gamma or beta) over the last axis of a
+/// runtime fp16 [1, C, H, W] input. NO with *why nil: another op.
+static BOOL lastAxisNormPlan(ANEGraphOperation *operation, ane::h16::LastAxisNorm *op,
+                             ane::h13::ElementwiseShape *shape, uint16_t *epsilon,
+                             NSString **why) {
+    if (why) *why = nil;
+    const BOOL softmax = [operation.operationName isEqualToString:@"softmax"];
+    const BOOL layerNorm = [operation.operationName isEqualToString:@"layer_norm"];
+    if (!softmax && !layerNorm) return NO;
+    const auto refuse = [why](NSString *text) { if (why) *why = text; return NO; };
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ane::h13::ElementwiseShape in{}, out{};
+    if (operation.results.count != 1 || !x || constantValue(x) ||
+        !elementwiseShape(x, &in) || !elementwiseShape(operation.results[0], &out) ||
+        in.channels != out.channels || in.height != out.height || in.width != out.width)
+        return refuse(@"H17 softmax and layer_norm need a runtime fp16 [1, C, H, W] input and a result of its shape");
+    long long axis = 0;
+    if (!(softmax ? int32Scalar(operation.operands[@"axis"].value, &axis)
+                  : int32Vector(operation.operands[@"axes"].value, 1, &axis)) ||
+        (axis != -1 && axis != 3))
+        return refuse(@"H17 softmax and layer_norm cover the last axis (W) only");
+    uint16_t bits = 0;
+    if (softmax && operation.arguments.count != 2)
+        return refuse(@"H17 softmax takes x and axis");
+    if (layerNorm && (operation.arguments.count != 3 ||
+                      !normEpsilon(operation.arguments[@"epsilon"], &bits)))
+        return refuse(@"H17 layer_norm takes x, axes and a constant epsilon in the fp16 range, without gamma or beta");
+    const auto code = softmax ? ane::h16::LastAxisNorm::Softmax : ane::h16::LastAxisNorm::LayerNorm;
+    const std::string refusal =
+        ane::h16::lastAxisNormRefusal(ane::h16::Generation::H17, code, in, bits);
+    if (!refusal.empty())
+        return refuse([NSString stringWithFormat:@"H17 %@: %s", operation.operationName,
+                                                 refusal.c_str()]);
+    if (op) *op = code;
+    if (shape) *shape = in;
+    if (epsilon) *epsilon = bits;
     return YES;
 }
 
@@ -2561,6 +2631,19 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         *manifestOperationOut = name;
         return YES;
     }
+    ane::h16::LastAxisNorm normOperation{};
+    ane::h13::ElementwiseShape normShape{};
+    uint16_t normEpsilonBits = 0;
+    if (gConvGeneration == 17 &&
+        lastAxisNormPlan(operation, &normOperation, &normShape, &normEpsilonBits, nullptr)) {
+        program = ane::h16::encodeLastAxisNorm(convGeneration(), normOperation, normShape,
+                                               normEpsilonBits);
+        *inputsOut = @[x];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
 
     H13BroadcastPlan broadcast{};
     ANEGraphValue *broadcastConstant = nil;
@@ -3737,6 +3820,12 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 NSString *poolWhy = nil;
                 if (!poolPlan(candidate, nullptr, nullptr, &poolWhy))
                     return reject(diagnostics, poolWhy, candidate, convDiagnostic());
+            } else if (gConvGeneration == 17 && sourceOperations.count == 1 &&
+                       ([candidate.operationName isEqualToString:@"softmax"] ||
+                        [candidate.operationName isEqualToString:@"layer_norm"])) {
+                NSString *normWhy = nil;
+                if (!lastAxisNormPlan(candidate, nullptr, nullptr, nullptr, &normWhy))
+                    return reject(diagnostics, normWhy, candidate, convDiagnostic());
             } else if (![fused containsObject:candidate]) {
                 return reject(diagnostics, @"H16G/H17 formula backend accepts only conv and a single-consumer fused ReLU (H17: also clip on fp16 weights, and a standalone same-shape add/sub/mul/maximum/minimum)", candidate, convDiagnostic());
             }
@@ -4860,12 +4949,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             // An H17 pool is one whole-tensor PE task as well.
             const BOOL pePool = gConvGeneration == 17 &&
                 poolPlan(operation, nullptr, nullptr, nullptr);
+            // So is a last-axis softmax or layer_norm, as one task chain.
+            const BOOL lastAxisNorm = gConvGeneration == 17 &&
+                lastAxisNormPlan(operation, nullptr, nullptr, nullptr, nullptr);
             BOOL broadcast = !peBinary && !pePool && broadcastPlan(operation, synthesizedConstants,
                                            !chainSchedule, &broadcastPlanned, &broadcastConstant);
             BOOL parity = !peBinary && !pePool && !broadcast &&
                 parityPlan(operation, synthesizedConstants, !chainSchedule, &operationPlan);
             H13ConvPlan convolutionPlan{};
-            BOOL normalization = !peBinary && !pePool && !parity && !broadcast &&
+            BOOL normalization = !peBinary && !pePool && !lastAxisNorm && !parity && !broadcast &&
                 normParityPlan(operation, &normalizationPlan);
             BOOL convolution = !parity && !broadcast && !normalization &&
                 convParityPlan(operation, &convolutionPlan);
@@ -4969,11 +5061,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (convolutionPlan.bias)
                     recordTensor(tensors, convolutionPlan.bias,
                                  convolutionPlan.bias.type.shape, @"constant");
-            } else if (peBinary) {
+            } else if (peBinary || lastAxisNorm) {
                 NSUInteger elements = 0;
                 if (!tensorElementCount(operation.results[0], &elements))
                     return reject(diagnostics,
-                        @"H17 PE operation result must have a positive static shape",
+                        @"H17 operation result must have a positive static shape",
                         operation);
                 inputSliceElements = inputPhysicalElements = elements;
                 outputSliceElements = outputPhysicalElements = elements;
@@ -5071,7 +5163,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 } else if (batched) {
                     inputOffset = outputOffset = 0;
                 } else if (parity || broadcast || normalization || convolution || peBinary ||
-                           pePool) {
+                           pePool || lastAxisNorm) {
                     outputOffset =
                         [[outputBaseOffsets objectForKey:operation] unsignedIntegerValue];
                 } else if (!tiled && !booleanLowered && !linearParity &&
@@ -5227,7 +5319,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                                               : @"apple-parity-conv")
                         : (peBinary ? @"h17-formula-pe"
                         : (pePool ? @"h17-formula-pool"
-                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified")))))),
+                        : (lastAxisNorm ? @"h17-formula-norm"
+                        : (parity ? @"h13-oracle-parity" : @"h13-source-qualified"))))))),
                     @"operation": manifestOperation,
                     @"inputs": inputRecords, @"constantInputs": constantInputs,
                     @"outputs": @[outputRecord],
