@@ -913,8 +913,10 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         diagnostics:diagnostics];
     if (diagnostics.errorCount) return NO;
     MILProgramSyntax *syntax = parser.parseProgram;
+    NSNumber *binaryPoint = nil;
     ANEGraphModule *module = syntax
-        ? [MILGraphImporter importProgram:syntax diagnostics:diagnostics] : nil;
+        ? [MILGraphImporter importProgram:syntax binaryPoint:&binaryPoint
+            diagnostics:diagnostics] : nil;
     if (!module || diagnostics.errorCount ||
         ![ANEGraphVerifier verifyModule:module diagnostics:diagnostics])
         return NO;
@@ -922,6 +924,17 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         return reject(diagnostics, [NSString stringWithFormat:
             @"%@ requires exactly one function", target.name], nil, unsupported);
     ANEGraphFunction *function = module.functions[0];
+    // The attribute covers the whole program, so one operation without a known
+    // binary-point field refuses it, before any other backend takes the graph.
+    if (binaryPoint)
+        for (ANEGraphOperation *operation in function.operations)
+            if (![operation.operationName isEqualToString:@"const"] &&
+                (target.generation != ane::h14::Generation::H17 ||
+                 ![operation.operationName isEqualToString:@"matmul"]))
+                return reject(diagnostics, [NSString stringWithFormat:
+                    @"%@ cannot encode ANEBinaryPoint for '%@'; only H17 constant-weight fp16 matmul can",
+                    target.name, operation.operationName], operation,
+                    code(target, @"unsupported-binary-point"));
     if (target.generation == ane::h14::Generation::H17)
         for (ANEGraphOperation *operation in function.operations)
             if ([operation.operationName isEqualToString:@"conv"])
@@ -1221,7 +1234,9 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                 : matvec
                 ? ane::h14::encodeMatvecParity(matvecShape,
                     static_cast<const std::uint8_t *>(matvecWeights.bytes),
-                    matvecWeights.length, target.generation)
+                    matvecWeights.length, target.generation,
+                    binaryPoint ? std::optional<std::uint32_t>(
+                        binaryPoint.unsignedIntValue) : std::nullopt)
                 : (normalization
                     ? ane::h14::encodeNormParity(normOperation, normShape)
                     : (plan.unary

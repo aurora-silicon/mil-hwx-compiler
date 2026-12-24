@@ -4,6 +4,15 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: the MIL program attribute `ANEBinaryPoint = int32(B)`, B from 4 to 31,
+  now sets the accumulator's binary point of constant-weight fp16 `matmul`.
+  The compiler used to parse it and drop it, so every program ran at the
+  default 16. The value goes into bits 8:13 of NE register `0x4904` in the
+  compute task; without the attribute the bytes do not change. A value out of
+  range, and any other operation or target, is refused by name. On an M5 Pro
+  64 products of 2^-20 add up to 0 at B = 16 and to 2^-14 at B = 20, and one
+  rule gives the outputs of all 28 values, bit for bit
+  (docs/ane/numerics.md).
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a

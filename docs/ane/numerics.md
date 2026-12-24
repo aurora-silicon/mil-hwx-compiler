@@ -15,6 +15,15 @@ The source-native paths documented in this repository use FP16 tensor surfaces f
 
 IEEE binary16 has a narrow dynamic range and less precision than FP32. Overflow, underflow, rounding, and cancellation can therefore change results even when the compiled operation is structurally correct. **Evidence: high.** The format behavior follows [IEEE 754](https://standards.ieee.org/ieee/754/6210/); an applied ANE source records the practical finite range near ±65,504 and recommends preflight checks in the pinned [ANEMLL README](https://github.com/Anemll/Anemll/blob/ff3b97783a64e5e59bb9da8a21f79290a1611142/README.md).
 
+The multiply-accumulate adds in fixed point, and a program can choose the binary point. On H17, `ANEBinaryPoint = int32(B)`, B from 4 to 31, makes a constant-weight fp16 `matmul` add its products as multiples of 2^-B; without the attribute B is 16. On one M5 Pro these four steps give 4,791,040 of 4,791,040 outputs bit for bit, over all 28 values:
+
+1. A product counts as zero when the exponents of its two factors sum to less than -B. A subnormal factor has exponent -14.
+2. Any other product is rounded to a multiple of 2^-B, ties away from zero, and added in index order.
+3. A product of 2^(31-B) or more in size, or with exponents that sum to more than 31-B, is infinite, and so is a partial sum outside [-2^(31-B), 2^(31-B)). An infinity stays. If an infinite product of the other sign follows, the output is a plain 0, so a wrong result can look valid.
+4. The sum is rounded to fp16, ties away from zero. Below 2^-14 it is rounded twice, to 11 significant bits and then to a multiple of 2^-24, which shows only from B = 26 on. A result that rounds to zero is +0.
+
+A larger B keeps smaller products and lowers the limit on partial sums: 2^15 at B = 16, 2^11 at B = 20, 2^7 at B = 24. For a 64 x 1024 x 1024 `matmul` with normally distributed inputs of RMS 1/16 and weights of RMS 0.02, the relative error against float64 falls from 4.2e-3 at B = 16 to 3.0e-4 at B = 20; rounding the exact result to fp16 costs 2.1e-4. The prediction made before this run was the rule that [omarchy-ane#945](https://github.com/joshuaswarren/omarchy-ane/pull/945) measured on M1. It gave every output up to B = 22, and 4,779,543 in all. The rest was read from the outputs afterwards: the zero after an infinite partial sum, which [#946](https://github.com/joshuaswarren/omarchy-ane/pull/946) also states, the limit on the exponents, which only two outputs show, the second rounding and the +0. **Evidence: high for H17 `matmul` on one M5 Pro; open question for other chips and operations.**
+
 Training adds a gradient-range problem. Loss scaling can keep small FP16 gradients representable, but scaling does not make every operator or update numerically stable. **Evidence: high for the numerical mechanism; medium for the private-ANE implementation.** The pinned [maderix/ANE repository](https://github.com/maderix/ANE/tree/d91c9845c0784dec7753048954fc6d0e8411fe29) documents its FP16 training constraints and scaling approach.
 
 ## Transcendentals come from fp16 lookup tables

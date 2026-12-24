@@ -148,10 +148,12 @@ bool supportsMatvecParity(MatvecShape shape,
 /// row-major fp16 constant, exactly the bytes the MIL blob reference resolves
 /// to. H17 builds both tasks from rules of (rows, reduction, columns) and
 /// carries the packed weight in its __KERN_0 kernel table beside a zero
-/// constant section.
+/// constant section. `binaryPoint`, H17 only and 4...31, sets the
+/// accumulator's product step to 2^-binaryPoint; without it the step is 2^-16.
 Program encodeMatvecParity(MatvecShape shape, const std::uint8_t *weights,
                            std::size_t weightBytes,
-                           Generation generation = Generation::H14);
+                           Generation generation = Generation::H14,
+                           std::optional<std::uint32_t> binaryPoint = std::nullopt);
 /// Apple's constant-section permutation for a [columns, reduction] fp16
 /// weight, proven byte-for-byte by research/mint_h14_matvec_probes.py.
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,

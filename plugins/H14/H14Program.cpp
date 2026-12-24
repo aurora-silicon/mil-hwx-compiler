@@ -343,6 +343,11 @@ constexpr U32 kInputSlot = 7;
 constexpr U32 kKernelSlot = 8;
 constexpr U32 kEnableSlot = 4;
 
+/// NE 0x4904 bits 8:13 place the accumulator's binary point: a signed offset
+/// from 20. The default word holds -4, binary point 16.
+constexpr fields::Field kMacBinaryPoint{8, 6};
+constexpr U32 kMacBinaryPointOrigin = 20;
+
 // Header words shared with the H16/H17 convolution tasks.
 constexpr U32 kHeaderFirstTask = 0x68;          // words 2 and 4 of task 0
 constexpr U32 kHeaderLastTask = 0x04000000;     // word 2 of the final task
@@ -507,7 +512,7 @@ Task stagingTask(MatvecShape shape) {
 
 /// Task 1: read the staged rows from L2, multiply by the kernel lanes and
 /// write product [M, N] to DRAM.
-Task computeTask(MatvecShape shape) {
+Task computeTask(MatvecShape shape, std::optional<U32> binaryPoint) {
     const U32 m = shape.rows, k = shape.reduction, n = shape.columns;
     const U32 stage = 1;
     const std::uint64_t weightBytes = std::uint64_t(2) * k * n;
@@ -534,6 +539,9 @@ Task computeTask(MatvecShape shape) {
     r[0x414c] = k * stagedRowBytes(m);
     r[0x4900] = 0x10000082;
     r[0x4904] = 0x103c00;
+    if (binaryPoint)
+        r[0x4904] = (r[0x4904] & ~kMacBinaryPoint.mask()) |
+                    kMacBinaryPoint.value(*binaryPoint - kMacBinaryPointOrigin);
     r[0x4910] = 0x3c00;
     if (m > 1) r[0x5114] = 2 * n;
     r[0x5138] = 0x1302031;
@@ -563,8 +571,8 @@ bool supported(MatvecShape shape) {
 }
 
 Program encode(MatvecShape shape, const std::uint8_t *weights,
-               std::size_t weightBytes) {
-    const Task compute = computeTask(shape);
+               std::size_t weightBytes, std::optional<U32> binaryPoint) {
+    const Task compute = computeTask(shape, binaryPoint);
     // Sixteen zero bytes open the H17 stream; tasks start on 16 bytes.
     std::vector<U32> text(4, 0);
     const auto staging = pack(stagingTask(shape), 0, true);
@@ -849,13 +857,18 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
 }
 
 Program encodeMatvecParity(MatvecShape shape, const std::uint8_t *weights,
-                           std::size_t weightBytes, Generation generation) {
+                           std::size_t weightBytes, Generation generation,
+                           std::optional<std::uint32_t> binaryPoint) {
     if (!supportsMatvecParity(shape, generation))
         throw std::invalid_argument(std::string(generationName(generation)) +
             " matmul geometry is outside the decoded parity envelope");
+    if (binaryPoint && (generation != Generation::H17 || *binaryPoint < 4 ||
+                        *binaryPoint > 31))
+        throw std::invalid_argument(std::string(generationName(generation)) +
+            " matmul cannot encode this accumulator binary point");
     Program program;
     if (generation == Generation::H17) {
-        program = h17matmul::encode(shape, weights, weightBytes);
+        program = h17matmul::encode(shape, weights, weightBytes, binaryPoint);
     } else {
         const auto *source = matvecTemplate(shape);
         program = streamProgram(source->text, source->textWords,
