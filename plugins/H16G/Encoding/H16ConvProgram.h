@@ -365,6 +365,9 @@ h13::Program linkMobileNetL2(Generation generation,
                              const std::vector<h13::Program> &programs,
                              MobileNetL2Variant variant,
                              std::vector<h13::LinkedLayer> *layout);
+/// Packs an NE task: plain registers in address order, then the kernel base
+/// and, when the task has them, the source and result DMA addresses.
+void packRelocatedTask(Task &task);
 void fuseRelu(h13::Program &program);
 /// The 128-byte NE activation table of clip(lo, hi) (fp16 bits; ReLU6 is
 /// clip(0, 6)): piecewise linear, identity between the bounds.

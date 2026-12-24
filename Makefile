@@ -38,7 +38,7 @@ STAGED_DRIVER_SOURCES := lib/Driver/ANEStagedCompiler.mm plugins/H16G/Encoding/H
 PASS_SOURCES := lib/Pass/ANEPassManager.mm
 PLUGIN_SOURCES := lib/Plugin/ANEPluginRegistry.mm
 DRIVER_SOURCES := lib/Model/ANEBlobResolver.mm lib/Runtime/ANEExecutableBundle.mm lib/Driver/ANECompiler.mm
-H16_FORMULA_SOURCES := plugins/H16G/Encoding/H16ConvProgram.cpp plugins/H13/H13Program.cpp
+H16_FORMULA_SOURCES := plugins/H16G/Encoding/H16ConvProgram.cpp plugins/H16G/Encoding/H17ResidentStrip.cpp plugins/H13/H13Program.cpp
 PRODUCTION_COMPILER_SOURCES := $(SUPPORT_SOURCES) $(MIL_LEXER_SOURCES) $(MIL_PARSER_SOURCES) $(GRAPH_SOURCES) $(OP_GRAPH_SOURCES) $(TRANSFORM_SOURCES) $(FUSION_SOURCES) $(LEGALIZE_SOURCES) $(SCHEDULED_SOURCES) $(STRUCTURED_TD_SOURCES) $(OBJECT_WRITER_SOURCES) $(CONSTANT_PACKER_SOURCES) $(STAGED_DRIVER_SOURCES) $(H16_FORMULA_SOURCES) lib/Driver/ANECompiler.mm lib/Model/ANEBlobResolver.mm lib/HWX/ANEHWXArtifact.mm lib/HWX/HWXImage.mm lib/Runtime/ANEExecutableBundle.mm
 RUNTIME_SOURCES := lib/Runtime/ANEProvisionedRuntime.mm
 RUNTIME_BUNDLE_SOURCES := lib/HWX/ANEHWXArtifact.mm lib/HWX/HWXImage.mm lib/IR/ANEGraphIR.mm lib/Runtime/ANEExecutableBundle.mm $(RUNTIME_SOURCES)
@@ -402,6 +402,8 @@ $(BUILD)/test_h16g_resnet50_packing: tests/test_h16g_resnet50_packing.cpp $(BUIL
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
 $(BUILD)/test_h16g_resnet50_program: tests/test_h16g_resnet50_program.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
+$(BUILD)/test_h17_resident_strip: tests/test_h17_resident_strip.cpp plugins/H16G/Encoding/H17ResidentStrip.cpp plugins/H16G/Encoding/H17ResidentStrip.h plugins/H16G/Encoding/H16ConvProgram.h $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $(filter %.cpp %.o,$^) -o $@
 $(BUILD)/h16_transformer_layer_norm_dump: tests/h16_transformer_layer_norm_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
 
@@ -426,7 +428,8 @@ test-h16g: test-h16g-conv-parity $(BUILD)/test_h16g_resnet50_packing $(BUILD)/te
 test-h16g-attention-reference:
 	python3 tests/test_h16g_attention_refs.py
 	python3 tests/test_h16g_attention_stage_check.py
-test-h17: test-h17-conv-parity $(BUILD)/mil-hwxc
+test-h17: test-h17-conv-parity $(BUILD)/test_h17_resident_strip $(BUILD)/mil-hwxc
+	$(BUILD)/test_h17_resident_strip
 	python3 tests/test_h16_h17_conv_cli.py $(BUILD)/mil-hwxc H17
 test-h16g-conv-parity: $(BUILD)/h16_conv_dump
 	python3 tests/test_h16_h17_conv_parity.py $< H16G

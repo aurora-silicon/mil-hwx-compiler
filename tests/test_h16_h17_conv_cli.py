@@ -107,6 +107,9 @@ def main():
             'linked-l2': (oracle['mil'], ('--schedule', 'linked-l2'),
                           'needs two or more convolutions' if TARGET == 'H16G'
                           else 'H16G also accepts'),
+            'linked-strip': (oracle['mil'], ('--schedule', 'linked-strip'),
+                             'needs two or more convolutions' if TARGET == 'H17'
+                             else "H17 also accepts 'linked-strip'"),
             'anec': (oracle['mil'], ('--format', 'anec'), 'HWX' if TARGET == 'H16G' else 'hwx'),
         }
         for name, (mil, extra, diagnostic) in neighbours.items():
@@ -115,9 +118,11 @@ def main():
             assert not output.exists(), name
         linked_chain(root)
         if TARGET == 'H17':
+            h17_strip_chain(root)
             h17_pe_reduce_slices(root)
     print(f'{TARGET} conv CLI PASS: {count} kernel packages (dense and sparse), bias, nonuniform weights, '
-          f'linked DRAM chain, padding/dilation/schedule/format refusals')
+          f'linked DRAM chain, ' + ('L2 strip chain, ' if TARGET == 'H17' else '') +
+          'padding/dilation/schedule/format refusals')
 
 
 def linked_chain(root):
@@ -180,6 +185,83 @@ def linked_chain(root):
         assert int(tasks[i]['blocks']['0x04d00']['words']['0x04d00'], 16) == 0x20000021 | i << 16
         assert int(tasks[i - 1]['blocks']['0x05100']['words']['0x05100'], 16) & 0xff == \
             (0xe1 if TARGET == 'H17' else 0xf1)
+
+
+def h17_strip_chain(root):
+    """linked-strip runs a 1x1 chain strip by strip with the intermediate in L2:
+    only the program's input and output reach DRAM. linked-strip-dram and a
+    chain that does not fit keep the intermediate in scratch."""
+    import struct
+    mib = 1 << 20
+
+    def chain(name, channels, h, w, schedule, kernel=1, bias=False):
+        body, x = '', 'x'
+        for i, (cin, cout) in enumerate(zip(channels, channels[1:])):
+            cells = [(-1) ** bin(o & c).count('1') for o in range(cout) for c in range(cin)]
+            payload = struct.pack(f'<{len(cells)}e', *cells) * kernel ** 2
+            (root / f'{name}{i}.bin').write_bytes(
+                struct.pack('<II', 1, 2) + bytes(56) +
+                struct.pack('<IIQQ', 0xDEADBEEF, 1, len(payload), 128) + bytes(40) + payload)
+            t, b = f'tensor<fp16, [{cout}, {cin}, {kernel}, {kernel}]>', f'tensor<fp16, [{cout}]>'
+            if bias:
+                body += f'    {b} b{i} = const()[name = string("b{i}"), val = {b}({[0] * cout})];\n'
+            body += (
+                f'    {t} w{i} = const()[name = string("w{i}"), val = {t}(BLOBFILE(path = string("@model_path/{name}{i}.bin"), offset = uint64(64)))];\n'
+                f'    tensor<fp16, [1, {cout}, {h}, {w}]> y{i} = conv({f"bias = b{i}, " if bias else ""}dilations = one, groups = g, '
+                f'pad = z, pad_type = p, strides = one, weight = w{i}, x = {x})[name = string("y{i}")];\n')
+            x = f'y{i}'
+        return compile_case(root, f'{name}-{schedule}', (
+            'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
+            f'  func main<ios18>(tensor<fp16, [1, {channels[0]}, {h}, {w}]> x) {{\n'
+            '    string p = const()[name = string("p"), val = string("same")];\n'
+            '    tensor<int32, [2]> one = const()[name = string("one"), val = tensor<int32, [2]>([1, 1])];\n'
+            '    tensor<int32, [4]> z = const()[name = string("z"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n'
+            '    int32 g = const()[name = string("g"), val = int32(1)];\n'
+            f'{body}  }} -> ({x});\n}}\n'), ('--schedule', schedule))
+
+    def read(result, output):
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((output / 'manifest.json').read_text())
+        data = (output / 'program-0.hwx').read_bytes()
+        got = parse_hwx(data, ISA)
+        assert not got['task_decode_errors'], got['task_decode_errors']
+        program = manifest['programs'][0]
+        assert len(manifest['programs']) == 1 and program['encoder'] == 'h17-strip-conv'
+        assert len(got['task_descriptors']) == program['taskDescriptors'] == len(manifest['tasks'])
+        assert manifest['scratch']['bytes'] == program['scratchBytes']
+        return program, [set(t['blocks']) for t in got['task_descriptors']], kernel_bytes(data)
+
+    resident, blocks, kernels = read(*chain('hadamard', (32, 32, 32), 256, 256, 'linked-strip'))
+    strips = resident['strips']
+    assert strips['resident'] and (strips['count'], strips['rows']) == (3, 86), strips
+    assert resident['scratchBytes'] == 0 and strips['l2PeakBytes'] <= 2 * mib
+    assert strips['tensorReadBytes'] == strips['tensorWriteBytes'] == 4 * mib
+    # Tasks alternate between the layers: the first reads DRAM, the second writes it.
+    assert [('0x04d00' in b, '0x05100' in b) for b in blocks] == [(True, False), (False, True)] * 3
+
+    dram, blocks, same = read(*chain('hadamard', (32, 32, 32), 256, 256, 'linked-strip-dram'))
+    assert dram['strips']['resident'] is False and dram['strips']['count'] == 1 and same == kernels
+    assert dram['scratchBytes'] == 4 * mib and dram['strips']['tensorReadBytes'] == 8 * mib
+    assert all('0x04d00' in b and '0x05100' in b for b in blocks) and len(blocks) == 2
+
+    # One row of this intermediate is 2 MiB, all of the L2.
+    wide, _, _ = read(*chain('wide', (64, 64, 64), 2, 16384, 'linked-strip'))
+    assert wide['strips']['resident'] is False and wide['scratchBytes'] == 4 * mib
+    assert 'does not fit in the 2 MiB L2' in wide['strips']['fallback'], wide['strips']
+
+    # 1024 inputs and 512 outputs make 64 KiB of kernel per engine, the most that
+    # has run on a device. The row a bias adds goes past it, and an M5 Pro engine
+    # hung on a 512 to 1024 layer of that size.
+    full, _, _ = read(*chain('full', (1024, 512, 512), 14, 14, 'linked-strip'))
+    assert full['strips']['resident'] and full['scratchBytes'] == 0, full['strips']
+
+    for name, channels, size, kernel, bias, diagnostic in (
+            ('biased', (1024, 512, 512), 14, 1, True, 'at most 64 KiB of kernel per engine'),
+            ('large', (129, 16, 16), 1024, 1, False, 'at most 256 MiB each'),
+            ('dense3x3', (32, 32, 32), 14, 3, False, 'dense 1x1 stride-1 convolutions only')):
+        result, output = chain(name, channels, size, size, 'linked-strip', kernel, bias)
+        assert result.returncode != 0 and diagnostic in result.stderr, (name, result.stderr)
+        assert not output.exists(), name
 
 
 def h17_pe_reduce_slices(root):
