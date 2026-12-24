@@ -5191,7 +5191,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (intermediateOutput) outputRecord[@"role"] = @"intermediate";
                 NSUInteger programIndex = programRecords.count;
                 NSData *payload = nil;
-                if (hwx) {
+                if (linkedSchedule) {
+                    // Only the combined program below is written.
+                    payload = [NSData data];
+                } else if (hwx) {
                     payload = encodeHWX(program, anec, error);
                     if (!payload) return NO;
                 } else {

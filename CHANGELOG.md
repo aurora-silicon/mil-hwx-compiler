@@ -4,6 +4,11 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- All targets: read only the header and the payload of a constant instead of
+  the whole weight file, and stop building per-layer objects that a linked
+  schedule throws away. A weight file that shrinks during the compile gives
+  the error `ane.model.blob-read`. An H17 MobileNetV1 compile (8.5 MB of
+  weights) takes 39 ms of CPU time instead of 62 ms on a busy M5 Pro.
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a
