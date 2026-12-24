@@ -3184,6 +3184,22 @@ h13::Program encodeClassifier(Generation gen, ConvShape s, const std::uint8_t *w
     if (layerOut) { *layerOut=Layer{s,false}; layerOut->classifier=true; }
     return p;
 }
+void packRelocatedTask(Task &t) {
+    Task plain=t;
+    for (U32 a:{0x4d00u,0x4d10u,0x4d14u,0x5100u,0x5108u,0x510cu,0x5510u,0x5514u}) plain.registers.erase(a);
+    packPlainGreedy(plain);
+    t.bytes=std::move(plain.bytes);
+    record(t,{0x5510,0x5514},t.kernelSlotFlags);
+    if (t.registers.count(0x4d00)) {
+        record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
+    }
+    if (t.registers.count(0x5100)) {
+        record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
+    }
+    if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
+    store(t.bytes,0,t.header[0]);
+}
 void fuseRelu(h13::Program &p) {
     // Repack through the descriptor's register record; do not scan arbitrary
     // payload words for a MAC literal.

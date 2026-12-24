@@ -15,7 +15,10 @@ What the backend covers:
   ([stride-2 facts](h16-h17-stride2-sparse-kernel-facts.md)); dense stride-2
   kernels hang the H17 engine and are never emitted;
 - `--schedule linked`: all layers in one program, intermediates in DRAM
-  scratch (slot 3, two ping-pong regions) with the DependencyMode edge.
+  scratch (slot 3, two ping-pong regions) with the DependencyMode edge;
+- `--schedule linked-strip` (H17): chains of dense 1x1 convolutions in
+  horizontal strips, intermediates in the L2 and no DRAM scratch
+  ([strip chains](#strip-chains-h17-l2-intermediates)).
 
 Descriptor parity holds for all 38 single-task and two-chain oracles per
 target and every kernel section, dense and sparse, matches Apple's SHA-256.
@@ -94,8 +97,9 @@ H17 NE write.
 Two resident schedules are descriptor-tested: depthwise C64/s2→pointwise
 C128, and pointwise C64→depthwise C64/s2→pointwise C128. External DMA appears
 at the endpoints only; task IDs, local chunk offsets, cumulative kernel bases,
-L2 bases and chain flags are rebuilt. These L2 forms stay a descriptor API;
-executable chains use the DRAM edges described below.
+L2 bases and chain flags are rebuilt. These two L2 forms stay a descriptor
+API. Executable chains use the DRAM edges or, for 1x1 chains on H17, the strip
+encoder, both described below.
 
 ## Wide surfaces: the denoise grid (H16G)
 
@@ -167,8 +171,9 @@ standalone result-skew formula.
   source DependencyMode at bits 28–29 and exposes CacheDMA TaskSync, but the
   focused conv corpus has no DRAM producer/consumer edge. Copying H13 control
   bits or enabling a guessed H16 handshake would not be a validated port.
-- General L2 capacity and allocator policy, and the meanings of generation
-  bits, destination modes, and cost hints beyond the recorded forms.
+- General L2 capacity and allocator policy outside the 1x1 strip chains, and
+  the meanings of generation bits, destination modes, and cost hints beyond the
+  recorded forms.
 - Harness/kernel ABI execution. A readable HWX package and field parity do not
   establish ABI compatibility or numerical correctness on a device.
 
@@ -208,8 +213,110 @@ tasks through DRAM scratch. Measured fields (round-2 DRAM chain):
 
 On the J700 the round-2 consumer form (low byte `0x41`, `0x4d08 = 0x4e`) and
 this DependencyMode-only form gave identical, deterministic results; without
-the dependency fields the chain races. L2-resident chains remain descriptor
-parity only.
+the dependency fields the chain races. The two measured L2-resident chains
+remain descriptor parity only.
+
+## Strip chains (H17, L2 intermediates)
+
+`--schedule linked-strip` runs a chain of dense 1x1 fp16 convolutions without
+DRAM scratch. The surfaces are cut into horizontal strips, and one strip
+passes through every layer before the next one loads: task `s * layers + l` is
+layer `l` of strip `s`. Only the first layer reads DRAM and only the last one
+writes it. Each intermediate strip stays in the 2 MiB L2 until the next task
+has used it.
+
+`H17ResidentStrip.cpp` builds the tasks from the shapes. Its tiling, L2
+layout, kernel order and synchronization follow
+[aurora-silicon/vane](https://github.com/aurora-silicon/vane) at 3176eeb (MIT,
+Copyright (c) 2026 Bartosz Nitka), which compiles such chains for H17 from
+ONNX.
+
+Covered layers: kernel 1x1, stride 1, one group, two or more input channels,
+output channels a multiple of 16 up to 512, sides of 1 to 16384 pixels, at most
+64 KiB of kernel per engine, optional bias and optional ReLU. The input, the
+output and the DRAM scratch take at most 256 MiB each and the whole program at
+most 512 MiB, because the Linux loader maps no more. Quantized weights, clip,
+PE operations, pools and the sliced classifier are refused by name. The kernel
+limit is the one vane uses. 1024 to 512 channels without a bias take exactly 64
+KiB, and that has run on a device in this form. A bias adds one row to the
+kernel, so the same layer with a bias is refused. With a bias, kernels up to 2
+KiB per engine have run so far. Kernels just above 64 KiB are known to be
+unsafe: an M5 Pro engine hung on biased 512 to 1024 layers that need 65,664
+bytes.
+
+- Strip height: the fewest strips that fit. The last strip may be shorter.
+- L2 placement: the source stage, the intermediates and the result stage are
+  each live together with their direct neighbours only. They alternate between
+  offset 0 and the space above the larger neighbour. A result whose tiles are
+  at least 32 pixels wide, or as wide as the row, leaves through a ring of
+  `8 KiB << ocg` instead of a stage.
+- Ordering: every task after the first waits for all earlier results (`0x4104`
+  bit 5). The source DMA of every later strip also waits for the task before
+  it (`0x4d00 = 0x10000021 | index<<16`: dependency kind 1, distance 0).
+- Header word 7 names the 64 KiB L2 blocks that hold the intermediates a task
+  reads or writes. It is zero when they are in DRAM.
+
+`planStrips` falls back to the DRAM form when not even a one-row strip fits,
+when the strips need more than 255 tasks, or when reading the kernels once per
+strip costs more bytes than the DMAs of the intermediates request (row padding
+is not counted). The manifest's `strips` record has the reason in `fallback`,
+next to the strip count and height, the L2 peak and the bytes the DMA
+descriptors request.
+
+`proveStrips` then decodes the finished task stream, checks every register
+against the shapes and follows every row from the input surface to the output
+surface. A program is written only if all spans lie inside the 2 MiB, no span
+is reused before its last use is ordered behind the reuse, each read sees
+exactly the rows its producer wrote, every output row is written once, and the
+input and output allocations hold every byte the DMAs address.
+
+`--schedule linked-strip-dram` is the control: the same encoder with
+whole-height tasks and the intermediates in DRAM scratch, two ping-pong
+regions or one for a two-layer chain.
+
+### Device evidence (M5 Pro, 2026-12-24)
+
+Runs went through the Linux driver (`/dev/accel/accel0`) on a Mac17,9: 21
+chains of 2 to 8 layers in the L2 form and in the DRAM form, 20 of them also
+as one program per layer. 472 checks with 2,222 executions ended without an
+ANE kernel warning or an engine restart. The L2 form gave the same bytes as the
+DRAM form in every chain, and the same values at every other strip height
+tried. The 15 integer chains, among them the Hadamard control `H² = 32I`,
+equal the exact product, and the six random-weight chains equal vane's
+simulator bit for bit.
+
+Latency is the host clock around one in-place execute call, 200 to 500 calls
+per form in shuffled blocks. The driver sleeps between its completion checks,
+so calls land on steps. p10 is closer to the engine's own time, p50 is what a
+caller sees.
+
+| Chain | Strips | Scratch, DRAM → L2 | p10, DRAM → L2 | p50, DRAM → L2 |
+| --- | --- | --- | --- | --- |
+| 32→32→32 @256 (Hadamard) | 3 of 86 rows | 4 MiB → 0 | 176 → 177 us | 260 → 256 us |
+| 32→32→32 @512 (Hadamard) | 9 of 57 | 16 MiB → 0 | 582 → 563 us | 603 → 613 us |
+| 4 layers, 32 channels @256 | 4 of 64 | 8 MiB → 0 | 307 → 216 us | 394 → 295 us |
+| 4 layers, 32 channels @512 | 16 of 32 | 32 MiB → 0 | 1124 → 754 us | 1152 → 772 us |
+| 8 layers, 32 channels @256 | 4 of 64 | 8 MiB → 0 | 564 → 291 us | 650 → 372 us |
+| 128→512→128 with ReLU @64 | 3 of 22 | 4 MiB → 0 | 178 → 87 us | 263 → 178 us |
+| 128→512→128 with ReLU @128 | 9 of 15 | 16 MiB → 0 | 562 → 204 us | 602 → 288 us |
+| 256→512→256 with ReLU @128 | 9 of 15 | 16 MiB → 0 | 591 → 368 us | 603 → 389 us |
+| 3 layers, 512 channels @64 | 4 of 16 | 8 MiB → 0 | 262 → 263 us | 295 → 281 us |
+
+The other chains gain 2 to 24 % at p50, except two 32-channel layers at
+64x1024, which lost 6 % in this run and gained 2 % in an earlier one.
+
+The DRAM form of 256→512→256 ran with tiles of 13 rows in its first layer. The
+encoder now makes them 15 rows, which fill the L2 exactly. That program has not
+run on a device. The other 41 programs of the 21 chains, one per form, are the
+same bytes as the ones that ran.
+
+A simple model fits these times. A task moves its DRAM reads and its DRAM
+writes at the same time, at 57 to 60 GB/s each way, and the tasks run one
+after another. In L2 the first layer only reads DRAM and the last one only
+writes it, so two layers with equal surfaces take as long as through DRAM.
+Every further layer costs only its compute time, 19 to 25 us instead of 64 to
+73 us for 32 channels at 256x256. Letting a strip load while the one before it
+still runs did not help (median 1.00x over 36 programs).
 
 ## Device evidence (J700, 2026-11-01)
 

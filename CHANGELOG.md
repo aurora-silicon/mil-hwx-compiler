@@ -4,6 +4,24 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: add `--schedule linked-strip`, which runs a chain of dense 1x1 fp16
+  convolutions in horizontal strips and keeps every intermediate in the 2
+  MiB L2. One strip passes through every layer before the next one loads, so
+  only the first layer reads DRAM and only the last one writes it. The
+  planner takes the fewest strips that fit and falls back to DRAM scratch,
+  with the reason in the manifest, when none does. Every program is decoded
+  again before it is written: spans inside the L2, no reuse before the last
+  use, each row written once. `linked-strip-dram` is the same encoder with
+  DRAM scratch. The tiling, L2 layout and synchronization follow
+  aurora-silicon/vane (MIT). On an M5 Pro, 128-512-128 with ReLU at 128x128
+  takes 288 us instead of 602 us through DRAM scratch (p50 of one call),
+  eight 32-channel layers at 256x256 take 372 us instead of 650 us, and two
+  32-channel layers at 256x256 take 256 us against 260 us, no gain.
+- All targets: read only the header and the payload of a constant instead of
+  the whole weight file, and stop building per-layer objects that a linked
+  schedule throws away. A weight file that shrinks during the compile gives
+  the error `ane.model.blob-read`. An H17 MobileNetV1 compile (8.5 MB of
+  weights) takes 39 ms of CPU time instead of 62 ms on a busy M5 Pro.
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a

@@ -8,6 +8,7 @@
 #import "HWXObjectWriter.h"
 #include "H13Program.h"
 #include "H16ConvProgram.h"
+#include "H17ResidentStrip.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -21,6 +22,9 @@ static thread_local std::vector<ane::h16::Layer> gConvLayers;
 // H17 --schedule linked: result name of the final 1x1 classifier conv after a
 // pooled head; that conv lowers to the sliced classifier.
 static thread_local std::string gH17ClassifierHead;
+// H17 --schedule linked-strip and linked-strip-dram: every layer takes the
+// strip encoder.
+static thread_local bool gConvStrips = false;
 static ane::h16::Generation convGeneration() {
     return gConvGeneration == 17 ? ane::h16::Generation::H17
                                 : ane::h16::Generation::H16G;
@@ -2746,9 +2750,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         const auto *biasBytes = static_cast<const std::uint8_t *>(biasData.bytes);
         if (gConvGeneration) {
             ane::h16::Layer layer;
-            program = ane::h16::encodeConv(convGeneration(), convolution.shape,
-                                          weightBytes, weights.length, biasBytes,
-                                          biasData.length, &layer);
+            const auto encode = gConvStrips ? ane::h16::encodeStripConv
+                                            : ane::h16::encodeConv;
+            program = encode(convGeneration(), convolution.shape,
+                             weightBytes, weights.length, biasBytes,
+                             biasData.length, &layer);
             gConvLayers.push_back(layer);
             *inputsOut = @[x];
             *constantInputOut = nil;
@@ -3549,11 +3555,17 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                      error:(NSError **)error {
     if (![target isEqualToString:@"H16G"] && ![target isEqualToString:@"H17"])
         return reject(diagnostics, @"formula conv target must be H16G or H17");
+    // `linked-strip` runs a dense 1x1 chain strip by strip with the
+    // intermediates in L2; `linked-strip-dram` runs the same strips through
+    // DRAM scratch.
+    const BOOL strips = [target isEqualToString:@"H17"] &&
+        ([schedule isEqualToString:@"linked-strip"] ||
+         [schedule isEqualToString:@"linked-strip-dram"]);
     struct Scope {
         int previous;
-        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); gH17ClassifierHead.clear(); }
-        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); gH17ClassifierHead.clear(); }
-    } scope([target isEqualToString:@"H17"] ? 17 : 16);
+        Scope(int generation, bool strip) : previous(gConvGeneration) { gConvGeneration=generation; gConvStrips=strip; gConvLayers.clear(); gH17ClassifierHead.clear(); }
+        ~Scope() { gConvGeneration=previous; gConvStrips=false; gConvLayers.clear(); gH17ClassifierHead.clear(); }
+    } scope([target isEqualToString:@"H17"] ? 17 : 16, strips);
     if (![format isEqualToString:@"hwx"])
         return reject(diagnostics, @"H16G/H17 formula conv packages require HWX", nil, convDiagnostic());
     // `linked` chains the layers through DRAM scratch with the DependencyMode
@@ -3568,9 +3580,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     BOOL mobileL2 = [target isEqualToString:@"H16G"] &&
         [mobileL2Schedules containsObject:schedule];
     if (![schedule isEqualToString:@"per-op"] &&
-        ![schedule isEqualToString:@"linked"] && !mobileL2)
+        ![schedule isEqualToString:@"linked"] && !mobileL2 && !strips)
         return reject(diagnostics,
-            @"H16G/H17 schedules are 'per-op' and 'linked'; H16G also accepts the MobileNet-only linked-l2 rung and bisection schedules",
+            @"H16G/H17 schedules are 'per-op' and 'linked'; H17 also accepts 'linked-strip' and 'linked-strip-dram'; H16G also accepts the MobileNet-only linked-l2 rung and bisection schedules",
             nil, convDiagnostic());
     return [self compileMILData:milData modelRoot:modelRoot format:format
         outputDirectory:directory schedule:schedule diagnostics:diagnostics error:error];
@@ -3605,9 +3617,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         ![schedule isEqualToString:@"chain"] &&
         ![schedule isEqualToString:@"linked"] &&
         ![schedule isEqualToString:@"linked-ring"] &&
-        ![schedule isEqualToString:@"linked-l2"] && !requestedH16MobileL2)
+        ![schedule isEqualToString:@"linked-l2"] && !requestedH16MobileL2 &&
+        !gConvStrips)
         return reject(diagnostics,
-            @"schedule must be 'per-op', 'chain', 'linked', 'linked-ring', or a supported H16G linked-l2 rung/bisection schedule", nil,
+            @"schedule must be 'per-op', 'chain', 'linked', 'linked-ring', an H17 linked-strip schedule, or a supported H16G linked-l2 rung/bisection schedule", nil,
             @"h13.unsupported-schedule");
     if ((!gConvGeneration || gConvGeneration==17) && requestedH16MobileL2)
         return reject(diagnostics,
@@ -3632,7 +3645,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     if (gConvGeneration && linkedRing)
         return reject(diagnostics, @"linked-ring is an H13-only schedule", nil,
                       @"h13.unsupported-schedule");
-    const BOOL linkedSchedule = linkedL2 || linkedRing ||
+    const BOOL linkedSchedule = linkedL2 || linkedRing || gConvStrips ||
         [schedule isEqualToString:@"linked"];
     struct LinkedGenericScope {
         BOOL previous;
@@ -3707,7 +3720,11 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         ? std::string("a sliced classifier takes fp16 weights")
                         : ane::h16::classifierRefusal(convGeneration(), plan.shape))
                     : quantizedWeight(plan.weight)
-                    ? ane::h16::quantConvRefusal(convGeneration(), plan.shape)
+                    ? (gConvStrips
+                        ? std::string("strip chains take fp16 weights")
+                        : ane::h16::quantConvRefusal(convGeneration(), plan.shape))
+                    : gConvStrips
+                    ? ane::h16::stripConvRefusal(convGeneration(), plan.shape)
                     : ane::h16::executableRefusal(plan.shape);
                 if (!refusal.empty())
                     return reject(diagnostics, [NSString stringWithUTF8String:refusal.c_str()], candidate, convDiagnostic());
@@ -3715,7 +3732,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 // H17 fuses clip (ReLU6) as an activation table on fp16 weights.
                 if (convPostOperation(sourceOperations, candidate,
                         function.returnValues, &fusion) &&
-                    (!fusion.clip || (gConvGeneration == 17 && !quantizedWeight(plan.weight))))
+                    (!fusion.clip || (gConvGeneration == 17 && !gConvStrips &&
+                                      !quantizedWeight(plan.weight))))
                     [fused addObject:fusion.consumer];
             } else if (gConvGeneration == 17 &&
                        (sourceOperations.count == 1 ||
@@ -5191,7 +5209,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 if (intermediateOutput) outputRecord[@"role"] = @"intermediate";
                 NSUInteger programIndex = programRecords.count;
                 NSData *payload = nil;
-                if (hwx) {
+                if (linkedSchedule) {
+                    // Only the combined program below is written.
+                    payload = [NSData data];
+                } else if (hwx) {
                     payload = encodeHWX(program, anec, error);
                     if (!payload) return NO;
                 } else {
@@ -5277,7 +5298,16 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 throw std::logic_error(
                     "h16-h17.linked: encoded layer bookkeeping is inconsistent");
             ane::h13::Program combined;
-            if (gConvGeneration && linkedL2) {
+            ane::h16::StripPlan strip;
+            ane::h16::StripProof stripProof;
+            if (gConvStrips) {
+                std::vector<ane::h13::ConvShape> shapes;
+                for (const auto &layer : gConvLayers) shapes.push_back(layer.shape);
+                strip=ane::h16::planStrips(convGeneration(),shapes,
+                    {bool([schedule isEqualToString:@"linked-strip"]),0});
+                combined=ane::h16::linkStrips(convGeneration(),gConvLayers,chainPrograms,
+                    strip,&stripProof);
+            } else if (gConvGeneration && linkedL2) {
                 const auto policy=[schedule isEqualToString:@"linked-l2"] || bisectL2
                     ? ane::h16::MobileNetL2Policy::Placement
                     : [schedule isEqualToString:@"linked-l2-schedule"]
@@ -5354,6 +5384,36 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     [intermediateStorageNames removeObject:result];
                 }
             }
+            // A strip chain runs every layer once per strip, so layer i owns
+            // the tasks i, i + layers, i + 2 * layers, ...
+            const NSUInteger stripLayers = gConvStrips ? programRecords.count : 0;
+            for (NSUInteger index = 0; index < stripLayers; ++index) {
+                NSDictionary *record = programRecords[index];
+                NSDictionary *output = [record[@"outputs"] firstObject];
+                NSString *result = output[@"name"];
+                NSString *edge = strip.resident ? @"l2-strip" : @"dram";
+                const BOOL final = index + 1 == stripLayers;
+                [layers addObject:@{
+                    @"result": result, @"operation": record[@"operation"],
+                    @"firstTask": @(index), @"taskStride": @(stripLayers),
+                    @"taskDescriptors": @(strip.count),
+                    @"inputEdge": index ? edge : @"dram",
+                    @"outputEdge": final ? @"dram" : edge}];
+                if (final) break;
+                if (!strip.resident)
+                    regions[result] = @{
+                        @"offset": @(index % 2 * (combined.scratchAllocationBytes /
+                                                  (stripLayers > 2 ? 2 : 1))),
+                        @"bytes": output[@"allocationBytes"], @"nchw": output[@"nchw"]};
+                [tensors removeObjectForKey:result];
+                [intermediateNames removeObject:result];
+                [intermediateStorageNames removeObject:result];
+            }
+            for (NSUInteger task = 0; gConvStrips && task < combined.taskCount; ++task)
+                [taskRecords addObject:@{
+                    @"index": @(task), @"layer": @(task % stripLayers),
+                    @"strip": @(task / stripLayers),
+                    @"operation": programRecords[task % stripLayers][@"operation"]}];
             scratch = @{@"bytes": @(combined.scratchAllocationBytes),
                         @"channel": @3, @"regions": regions};
             NSDictionary *firstRecord = programRecords.firstObject;
@@ -5362,7 +5422,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             NSMutableDictionary *combinedRecord = [@{
                 @"file": file, @"bytes": @(combinedPayload.length),
                 @"taskDescriptors": @(combined.taskCount),
-                @"encoder": gConvGeneration && linkedL2
+                @"encoder": gConvStrips ? @"h17-strip-conv"
+                    : gConvGeneration && linkedL2
                     ? @"h16g-mobilenet-linked-l2"
                     : (linkedRing ? @"h13-mobilenet-linked-ring"
                                   : @"h13-linked-conv"),
@@ -5399,6 +5460,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     @"h16Execute": h16ExecuteResources(combined),
                 }];
             }
+            if (gConvStrips)
+                combinedRecord[@"strips"] = @{
+                    @"resident": @(strip.resident), @"count": @(strip.count),
+                    @"rows": @(strip.rows), @"fallback": @(strip.fallback.c_str()),
+                    @"l2PeakBytes": @(stripProof.l2PeakBytes),
+                    @"tensorReadBytes": @(stripProof.tensorReadBytes),
+                    @"tensorWriteBytes": @(stripProof.tensorWriteBytes),
+                    @"kernelReadBytes": @(stripProof.kernelReadBytes),
+                };
             [programRecords removeAllObjects];
             [programRecords addObject:combinedRecord];
             [payloads removeAllObjects];
@@ -5640,7 +5710,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }];
     if (chainSchedule || linkedSchedule)
         [manifest addEntriesFromDictionary:@{
-            @"schedule": linkedL2 ? schedule
+            @"schedule": linkedL2 || gConvStrips ? schedule
                 : (linkedRing ? @"linked-ring"
                               : (linkedSchedule ? @"linked" : @"chain")),
             @"tasks": taskRecords, @"scratch": scratch}];
